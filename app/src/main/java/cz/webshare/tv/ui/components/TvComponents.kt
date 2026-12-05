@@ -294,7 +294,10 @@ fun TvPosterCard(
     modifier: Modifier = Modifier,
     width: Dp = 136.dp,
     height: Dp = 200.dp,
-    rankNumber: Int? = null
+    rankNumber: Int? = null,
+    bringIntoViewTop: Dp = 0.dp,
+    bringIntoViewBottom: Dp = 0.dp,
+    bringIntoViewHorizontal: Dp = 32.dp
 ) {
     val context = LocalContext.current
     val focusRegistry = LocalFocusRestoreRegistry.current
@@ -323,7 +326,11 @@ fun TvPosterCard(
         modifier = modifier
             .width(width)
             .height(height)
-            .tvBringIntoViewPadding(horizontalPadding = 32.dp, topPadding = 0.dp, bottomPadding = 0.dp)
+            .tvBringIntoViewPadding(
+                horizontalPadding = bringIntoViewHorizontal,
+                topPadding = bringIntoViewTop,
+                bottomPadding = bringIntoViewBottom
+            )
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -476,11 +483,11 @@ fun TvContinueWatchingCard(
     onMarkAsWatched: (() -> Unit)? = null,
     onRemoveFromRow: (() -> Unit)? = null,
     onOpenDetail: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    cardFocusRequester: FocusRequester = remember { FocusRequester() }
 ) {
     val context = LocalContext.current
     val focusRegistry = LocalFocusRestoreRegistry.current
-    val cardFocusRequester = remember { FocusRequester() }
     var isFocused by remember { mutableStateOf(false) }
     var isHoldingSelect by remember { mutableStateOf(false) }
     var longPressFired by remember { mutableStateOf(false) }
@@ -1114,19 +1121,23 @@ fun Modifier.tvBringIntoViewPadding(
 }
 
 /**
- * Keeps D-Pad focus inside a horizontal row: pressing LEFT/RIGHT on the first/last item (or
- * while the neighbour is not yet composed) is consumed instead of letting the focus search
- * escape to an unrelated target such as the top navigation bar.
+ * Keeps D-Pad focus inside a horizontal row at its first/last item without wrapping the row
+ * in `.focusGroup()`, so vertical UP/DOWN traversal between rows preserves the user's horizontal
+ * column instead of snapping back to index 0.
  */
-@OptIn(ExperimentalComposeUiApi::class)
-fun Modifier.tvTrapHorizontalFocus(): Modifier = this
-    .focusProperties {
-        exit = { direction ->
-            if (direction == FocusDirection.Left || direction == FocusDirection.Right) {
-                FocusRequester.Cancel
-            } else {
-                FocusRequester.Default
-            }
+fun Modifier.tvTrapHorizontalEdge(
+    isFirst: Boolean,
+    isLast: Boolean
+): Modifier = if (!isFirst && !isLast) {
+    this
+} else {
+    this.onPreviewKeyEvent { event ->
+        if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+            val keyCode = event.nativeKeyEvent.keyCode
+            (isFirst && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) ||
+                (isLast && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+        } else {
+            false
         }
     }
-    .focusGroup()
+}

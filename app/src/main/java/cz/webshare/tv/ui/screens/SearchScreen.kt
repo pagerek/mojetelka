@@ -24,7 +24,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
@@ -59,7 +59,7 @@ import cz.webshare.tv.ui.components.TechBadgePill
 import cz.webshare.tv.ui.components.TvButton
 import cz.webshare.tv.ui.components.TvColors
 import cz.webshare.tv.ui.components.tvBringIntoViewPadding
-import cz.webshare.tv.ui.components.tvTrapHorizontalFocus
+import cz.webshare.tv.ui.components.tvTrapHorizontalEdge
 import cz.webshare.tv.ui.components.TvPosterCard
 import kotlinx.coroutines.delay
 
@@ -338,14 +338,17 @@ fun SearchScreen(
                     modifier = Modifier.padding(end = 8.dp)
                 )
                 LazyRow(
-                    modifier = Modifier.tvTrapHorizontalFocus(),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(QUICK_SEARCH_TIPS) { tip ->
+                    itemsIndexed(QUICK_SEARCH_TIPS) { idx, tip ->
                         TvButton(
                             text = tip,
                             isSelected = query.equals(tip, ignoreCase = true),
+                            modifier = Modifier.tvTrapHorizontalEdge(
+                                isFirst = false,
+                                isLast = idx == QUICK_SEARCH_TIPS.lastIndex
+                            ),
                             paddingValues = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             onClick = { onQueryChange(tip) }
                         )
@@ -407,18 +410,14 @@ fun SearchScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(results, key = { it.id }) { item ->
-                            Box(
-                                modifier = Modifier.tvBringIntoViewPadding(
-                                    topPadding = 16.dp,
-                                    bottomPadding = 32.dp
-                                )
-                            ) {
-                                TvPosterCard(
-                                    item = item,
-                                    onFocused = onFocusItem,
-                                    onClick = onOpenDetail
-                                )
-                            }
+                            TvPosterCard(
+                                item = item,
+                                onFocused = onFocusItem,
+                                onClick = onOpenDetail,
+                                bringIntoViewTop = 16.dp,
+                                bringIntoViewBottom = 32.dp,
+                                bringIntoViewHorizontal = 0.dp
+                            )
                         }
                     }
                 }

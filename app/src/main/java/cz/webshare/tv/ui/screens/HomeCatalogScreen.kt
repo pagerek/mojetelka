@@ -37,8 +37,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,7 +76,7 @@ import cz.webshare.tv.ui.components.TvContinueWatchingCard
 import cz.webshare.tv.ui.components.TvNavTabItem
 import cz.webshare.tv.ui.components.tvBringIntoViewContainer
 import cz.webshare.tv.ui.components.tvBringIntoViewPadding
-import cz.webshare.tv.ui.components.tvTrapHorizontalFocus
+import cz.webshare.tv.ui.components.tvTrapHorizontalEdge
 import cz.webshare.tv.ui.components.TvPosterCard
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -261,6 +263,35 @@ fun HomeCatalogScreen(
         }
     }
 
+    val historyFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val firstSectionItemFocusRequester = remember { FocusRequester() }
+    var isHistoryRowFocused by remember { mutableStateOf(false) }
+    var pendingHistoryFocusKey by remember { mutableStateOf<String?>(null) }
+    var pendingHistoryFallback by remember { mutableStateOf(false) }
+    var pendingFocusNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(pendingFocusNonce) {
+        if (pendingFocusNonce == 0) return@LaunchedEffect
+        val targetKey = pendingHistoryFocusKey
+        val useFallback = pendingHistoryFallback
+        // Wait for the Popup window to finish dismissing and LazyRow to recompose
+        delay(60L)
+        if (targetKey != null) {
+            runCatching { historyFocusRequesters[targetKey]?.requestFocus() }
+            delay(100L)
+            if (!isHistoryRowFocused) {
+                runCatching { historyFocusRequesters[targetKey]?.requestFocus() }
+            }
+        } else if (useFallback) {
+            val moved = runCatching { firstSectionItemFocusRequester.requestFocus(); true }.getOrDefault(false)
+            if (!moved && contentFocusRequester != null) {
+                runCatching { contentFocusRequester.requestFocus() }
+            }
+        }
+        pendingHistoryFocusKey = null
+        pendingHistoryFallback = false
+    }
+
     Box(
         modifier = Modifier.fillMaxSize()
     ) {
@@ -330,7 +361,8 @@ fun HomeCatalogScreen(
                                 )
                             }
                             LazyRow(
-                                modifier = Modifier.tvTrapHorizontalFocus(),
+                                modifier = Modifier
+                                    .onFocusChanged { isHistoryRowFocused = it.hasFocus },
                                 contentPadding = PaddingValues(horizontal = 32.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
@@ -338,18 +370,50 @@ fun HomeCatalogScreen(
                                     relevantHistory,
                                     key = { _, it -> "${it.mediaId}_${it.seasonNumber}_${it.episodeNumber}" }
                                 ) { hIdx, hItem ->
-                                    val cwMod = if (!hasTiles && hIdx == 0 && contentFocusRequester != null) {
+                                    val itemKey = "${hItem.mediaId}_${hItem.seasonNumber}_${hItem.episodeNumber}"
+                                    val itemFocusRequester = remember(itemKey) { FocusRequester() }
+                                    DisposableEffect(itemKey) {
+                                        historyFocusRequesters[itemKey] = itemFocusRequester
+                                        onDispose {
+                                            if (historyFocusRequesters[itemKey] === itemFocusRequester) {
+                                                historyFocusRequesters.remove(itemKey)
+                                            }
+                                        }
+                                    }
+                                    val scheduleFocusAfterRemoval: () -> Unit = {
+                                        val remaining = relevantHistory.filterIndexed { idx, _ -> idx != hIdx }
+                                        if (remaining.isNotEmpty()) {
+                                            val nextItem = remaining[hIdx.coerceAtMost(remaining.lastIndex)]
+                                            pendingHistoryFocusKey = "${nextItem.mediaId}_${nextItem.seasonNumber}_${nextItem.episodeNumber}"
+                                            pendingHistoryFallback = false
+                                        } else {
+                                            pendingHistoryFocusKey = null
+                                            pendingHistoryFallback = true
+                                        }
+                                        pendingFocusNonce++
+                                    }
+                                    val cwMod = (if (!hasTiles && hIdx == 0 && contentFocusRequester != null) {
                                         Modifier.focusRequester(contentFocusRequester)
                                     } else {
                                         Modifier
-                                    }
+                                    }).tvTrapHorizontalEdge(
+                                        isFirst = hIdx == 0,
+                                        isLast = hIdx == relevantHistory.lastIndex
+                                    )
                                     TvContinueWatchingCard(
                                         item = hItem,
                                         modifier = cwMod,
+                                        cardFocusRequester = itemFocusRequester,
                                         onClick = { onResumeHistory(hItem) },
                                         onPlayFromBeginning = { onRestartHistoryFromBeginning(hItem) },
-                                        onMarkAsWatched = { onMarkHistoryWatched(hItem) },
-                                        onRemoveFromRow = { onRemoveHistoryItem(hItem) },
+                                        onMarkAsWatched = {
+                                            scheduleFocusAfterRemoval()
+                                            onMarkHistoryWatched(hItem)
+                                        },
+                                        onRemoveFromRow = {
+                                            scheduleFocusAfterRemoval()
+                                            onRemoveHistoryItem(hItem)
+                                        },
                                         onOpenDetail = { onOpenHistoryDetail(hItem) }
                                     )
                                 }
@@ -373,17 +437,21 @@ fun HomeCatalogScreen(
                             modifier = Modifier.padding(horizontal = 32.dp, vertical = 4.dp)
                         )
                         LazyRow(
-                            modifier = Modifier.tvTrapHorizontalFocus(),
                             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             val isRankedChart = section.id == "trending_movies" || section.id == "top_movies"
                             itemsIndexed(section.items, key = { _, item -> item.id }) { itemIdx, item ->
                                 val topRank = if (isRankedChart && itemIdx < 10) itemIdx + 1 else null
-                                val cardMod = if (!hasTiles && relevantHistory.isEmpty() && secIdx == 0 && itemIdx == 0 && contentFocusRequester != null) {
-                                    Modifier.focusRequester(contentFocusRequester)
-                                } else {
-                                    Modifier
+                                var cardMod: Modifier = Modifier.tvTrapHorizontalEdge(
+                                    isFirst = itemIdx == 0,
+                                    isLast = itemIdx == section.items.lastIndex
+                                )
+                                if (secIdx == 0 && itemIdx == 0) {
+                                    cardMod = cardMod.focusRequester(firstSectionItemFocusRequester)
+                                    if (!hasTiles && relevantHistory.isEmpty() && contentFocusRequester != null) {
+                                        cardMod = cardMod.focusRequester(contentFocusRequester)
+                                    }
                                 }
                                 TvPosterCard(
                                     item = item,
@@ -414,6 +482,31 @@ fun MyListScreen(
     onRemoveHistoryItem: (WatchProgressItem) -> Unit = {},
     onOpenHistoryDetail: (WatchProgressItem) -> Unit = {}
 ) {
+    val historyFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val firstMyListFocusRequester = remember { FocusRequester() }
+    var isHistoryRowFocused by remember { mutableStateOf(false) }
+    var pendingHistoryFocusKey by remember { mutableStateOf<String?>(null) }
+    var pendingHistoryFallback by remember { mutableStateOf(false) }
+    var pendingFocusNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(pendingFocusNonce) {
+        if (pendingFocusNonce == 0) return@LaunchedEffect
+        val targetKey = pendingHistoryFocusKey
+        val useFallback = pendingHistoryFallback
+        delay(60L)
+        if (targetKey != null) {
+            runCatching { historyFocusRequesters[targetKey]?.requestFocus() }
+            delay(100L)
+            if (!isHistoryRowFocused) {
+                runCatching { historyFocusRequesters[targetKey]?.requestFocus() }
+            }
+        } else if (useFallback && myList.isNotEmpty()) {
+            runCatching { firstMyListFocusRequester.requestFocus() }
+        }
+        pendingHistoryFocusKey = null
+        pendingHistoryFallback = false
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -448,7 +541,8 @@ fun MyListScreen(
                             )
                         }
                         LazyRow(
-                            modifier = Modifier.tvTrapHorizontalFocus(),
+                            modifier = Modifier
+                                .onFocusChanged { isHistoryRowFocused = it.hasFocus },
                             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
@@ -456,18 +550,50 @@ fun MyListScreen(
                                 watchHistory,
                                 key = { _, it -> "${it.mediaId}_${it.seasonNumber}_${it.episodeNumber}" }
                             ) { hIdx, hItem ->
-                                val cwMod = if (hIdx == 0 && contentFocusRequester != null) {
+                                val itemKey = "${hItem.mediaId}_${hItem.seasonNumber}_${hItem.episodeNumber}"
+                                val itemFocusRequester = remember(itemKey) { FocusRequester() }
+                                DisposableEffect(itemKey) {
+                                    historyFocusRequesters[itemKey] = itemFocusRequester
+                                    onDispose {
+                                        if (historyFocusRequesters[itemKey] === itemFocusRequester) {
+                                            historyFocusRequesters.remove(itemKey)
+                                        }
+                                    }
+                                }
+                                val scheduleFocusAfterRemoval: () -> Unit = {
+                                    val remaining = watchHistory.filterIndexed { idx, _ -> idx != hIdx }
+                                    if (remaining.isNotEmpty()) {
+                                        val nextItem = remaining[hIdx.coerceAtMost(remaining.lastIndex)]
+                                        pendingHistoryFocusKey = "${nextItem.mediaId}_${nextItem.seasonNumber}_${nextItem.episodeNumber}"
+                                        pendingHistoryFallback = false
+                                    } else {
+                                        pendingHistoryFocusKey = null
+                                        pendingHistoryFallback = true
+                                    }
+                                    pendingFocusNonce++
+                                }
+                                val cwMod = (if (hIdx == 0 && contentFocusRequester != null) {
                                     Modifier.focusRequester(contentFocusRequester)
                                 } else {
                                     Modifier
-                                }
+                                }).tvTrapHorizontalEdge(
+                                    isFirst = hIdx == 0,
+                                    isLast = hIdx == watchHistory.lastIndex
+                                )
                                 TvContinueWatchingCard(
                                     item = hItem,
                                     modifier = cwMod,
+                                    cardFocusRequester = itemFocusRequester,
                                     onClick = { onResumeHistory(hItem) },
                                     onPlayFromBeginning = { onRestartHistoryFromBeginning(hItem) },
-                                    onMarkAsWatched = { onMarkHistoryWatched(hItem) },
-                                    onRemoveFromRow = { onRemoveHistoryItem(hItem) },
+                                    onMarkAsWatched = {
+                                        scheduleFocusAfterRemoval()
+                                        onMarkHistoryWatched(hItem)
+                                    },
+                                    onRemoveFromRow = {
+                                        scheduleFocusAfterRemoval()
+                                        onRemoveHistoryItem(hItem)
+                                    },
                                     onOpenDetail = { onOpenHistoryDetail(hItem) }
                                 )
                             }
@@ -509,15 +635,19 @@ fun MyListScreen(
                         }
                     } else {
                         LazyRow(
-                            modifier = Modifier.tvTrapHorizontalFocus(),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 6.dp)
                         ) {
                             itemsIndexed(myList, key = { _, it -> it.id }) { idx, item ->
-                                val cardMod = if (watchHistory.isEmpty() && idx == 0 && contentFocusRequester != null) {
-                                    Modifier.focusRequester(contentFocusRequester)
-                                } else {
-                                    Modifier
+                                var cardMod: Modifier = Modifier.tvTrapHorizontalEdge(
+                                    isFirst = idx == 0,
+                                    isLast = idx == myList.lastIndex
+                                )
+                                if (idx == 0) {
+                                    cardMod = cardMod.focusRequester(firstMyListFocusRequester)
+                                    if (watchHistory.isEmpty() && contentFocusRequester != null) {
+                                        cardMod = cardMod.focusRequester(contentFocusRequester)
+                                    }
                                 }
                                 TvPosterCard(
                                     item = item,
@@ -542,7 +672,6 @@ private fun CategoryTilesRow(
 ) {
     LazyRow(
         modifier = Modifier
-            .tvTrapHorizontalFocus()
             .fillMaxWidth()
             .tvBringIntoViewContainer(topPadding = 12.dp, bottomPadding = 20.dp)
             .padding(top = 4.dp, bottom = 10.dp),
@@ -552,11 +681,14 @@ private fun CategoryTilesRow(
         itemsIndexed(sections, key = { _, it -> "tile_${it.id}" }) { idx, section ->
             CategoryTileCard(
                 label = categoryTileShortLabel(section),
-                modifier = if (idx == 0 && firstTileFocusRequester != null) {
+                modifier = (if (idx == 0 && firstTileFocusRequester != null) {
                     Modifier.focusRequester(firstTileFocusRequester)
                 } else {
                     Modifier
-                },
+                }).tvTrapHorizontalEdge(
+                    isFirst = idx == 0,
+                    isLast = idx == sections.lastIndex
+                ),
                 onClick = { onSelectCategory(section) }
             )
         }
@@ -656,12 +788,13 @@ private fun categoryTileShortLabel(section: CatalogSection): String = when (sect
 fun CategoryGridScreen(
     section: CatalogSection,
     isExpanding: Boolean,
+    firstGridFocusRequester: FocusRequester = remember { FocusRequester() },
     onBack: () -> Unit,
     onFocusItem: (CatalogItem) -> Unit,
     onOpenDetail: (CatalogItem) -> Unit
 ) {
-    val firstGridFocusRequester = remember { FocusRequester() }
     LaunchedEffect(section.id) {
+        delay(50L)
         runCatching { firstGridFocusRequester.requestFocus() }
     }
 
@@ -713,19 +846,15 @@ fun CategoryGridScreen(
         ) {
             items(section.items.size, key = { idx -> section.items[idx].id }) { idx ->
                 val item = section.items[idx]
-                Box(
-                    modifier = Modifier.tvBringIntoViewPadding(
-                        topPadding = 14.dp,
-                        bottomPadding = 18.dp
-                    )
-                ) {
-                    TvPosterCard(
-                        item = item,
-                        onFocused = onFocusItem,
-                        onClick = onOpenDetail,
-                        modifier = if (idx == 0) Modifier.focusRequester(firstGridFocusRequester) else Modifier
-                    )
-                }
+                TvPosterCard(
+                    item = item,
+                    onFocused = onFocusItem,
+                    onClick = onOpenDetail,
+                    bringIntoViewTop = 14.dp,
+                    bringIntoViewBottom = 18.dp,
+                    bringIntoViewHorizontal = 0.dp,
+                    modifier = if (idx == 0) Modifier.focusRequester(firstGridFocusRequester) else Modifier
+                )
             }
         }
     }

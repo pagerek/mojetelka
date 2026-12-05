@@ -926,11 +926,12 @@ class CatalogApi(
         secondary: List<CatalogItem>
     ): List<CatalogItem> {
         val seenKeys = LinkedHashSet<String>()
+        val seenIds = LinkedHashSet<String>()
         val merged = ArrayList<CatalogItem>(primary.size + secondary.size)
         for (item in primary + secondary) {
             val key = item.imdbId?.takeIf { it.isNotBlank() }
                 ?: normalizeForComparison(item.title)
-            if (seenKeys.add(key)) {
+            if (seenKeys.add(key) && seenIds.add(item.id)) {
                 merged.add(item)
             }
         }

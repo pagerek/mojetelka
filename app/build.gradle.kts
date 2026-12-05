@@ -11,8 +11,8 @@ android {
         applicationId = "cz.webshare.tv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 18
-        versionName = "1.3.13"
+        versionCode = 19
+        versionName = "1.3.14"
 
         vectorDrawables {
             useSupportLibrary = true

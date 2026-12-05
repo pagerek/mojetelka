@@ -131,6 +131,7 @@ fun WebshareTvApp(viewModel: MainViewModel) {
 
             CompositionLocalProvider(LocalFocusRestoreRegistry provides focusRegistry) {
                 val settingsLeftFocusRequester = remember { FocusRequester() }
+                val categoryGridFocusRequester = remember { FocusRequester() }
                 val tabContentFocusRequesters = remember {
                     NavTab.entries.associateWith { FocusRequester() }
                 }
@@ -139,11 +140,12 @@ fun WebshareTvApp(viewModel: MainViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .focusProperties {
+                            if (hasOverlay) {
+                                enter = { FocusRequester.Cancel }
+                            }
+                        }
                         .focusGroup()
-                        .then(
-                            if (hasOverlay) Modifier.focusProperties { canFocus = false }
-                            else Modifier
-                        )
                 ) {
                     val targetTint = when (state.activeTab) {
                         NavTab.HOME -> Color(0xFF280B10)      // Subtle crimson
@@ -169,7 +171,11 @@ fun WebshareTvApp(viewModel: MainViewModel) {
                                 preferences = state.preferences,
                                 onSelectTab = { viewModel.selectTab(it) },
                                 settingsLeftFocusRequester = settingsLeftFocusRequester,
-                                contentFocusRequester = tabContentFocusRequesters[state.activeTab]
+                                contentFocusRequester = if (state.activeTab == NavTab.HOME && state.activeCategorySection != null) {
+                                    categoryGridFocusRequester
+                                } else {
+                                    tabContentFocusRequesters[state.activeTab]
+                                }
                             )
 
                             Crossfade(
@@ -184,25 +190,32 @@ fun WebshareTvApp(viewModel: MainViewModel) {
                                     NavTab.HOME -> {
                                         val expandedCategory = state.activeCategorySection
                                         var wasCategoryExpanded by remember { mutableStateOf(false) }
+                                        var savedHomeFocusRequester by remember { mutableStateOf<FocusRequester?>(null) }
                                         LaunchedEffect(expandedCategory) {
                                             if (expandedCategory != null) {
+                                                if (!wasCategoryExpanded) {
+                                                    savedHomeFocusRequester = focusRegistry.lastFocusedRequester
+                                                }
                                                 wasCategoryExpanded = true
                                             } else if (wasCategoryExpanded) {
                                                 wasCategoryExpanded = false
                                                 kotlinx.coroutines.delay(50L)
-                                                runCatching { focusRegistry.lastFocusedRequester?.requestFocus() }
+                                                val target = savedHomeFocusRequester
+                                                    ?: tabContentFocusRequesters[NavTab.HOME]
+                                                runCatching { target?.requestFocus() }
+                                                savedHomeFocusRequester = null
                                             }
                                         }
                                         Box(modifier = Modifier.fillMaxSize()) {
                                             Box(
-                                                modifier = if (expandedCategory != null) {
-                                                    Modifier
-                                                        .fillMaxSize()
-                                                        .focusGroup()
-                                                        .focusProperties { canFocus = false }
-                                                } else {
-                                                    Modifier.fillMaxSize()
-                                                }
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .focusProperties {
+                                                        if (expandedCategory != null) {
+                                                            enter = { FocusRequester.Cancel }
+                                                        }
+                                                    }
+                                                    .focusGroup()
                                             ) {
                                                 HomeCatalogScreen(
                                                     sections = state.sections,
@@ -231,6 +244,7 @@ fun WebshareTvApp(viewModel: MainViewModel) {
                                                     CategoryGridScreen(
                                                         section = expandedCategory,
                                                         isExpanding = state.isCategoryExpanding,
+                                                        firstGridFocusRequester = categoryGridFocusRequester,
                                                         onBack = { viewModel.closeCategory() },
                                                         onFocusItem = { viewModel.updateFocusedHero(it) },
                                                         onOpenDetail = { viewModel.openMediaDetail(it) }

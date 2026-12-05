@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -61,7 +62,7 @@ import cz.webshare.tv.ui.components.TvColors
 import cz.webshare.tv.ui.components.TvIconButton
 import cz.webshare.tv.ui.components.tvBringIntoViewContainer
 import cz.webshare.tv.ui.components.tvBringIntoViewPadding
-import cz.webshare.tv.ui.components.tvTrapHorizontalFocus
+import cz.webshare.tv.ui.components.tvTrapHorizontalEdge
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -353,14 +354,17 @@ fun MediaDetailScreen(
 
                         // Season Tabs
                         LazyRow(
-                            modifier = Modifier.tvTrapHorizontalFocus(),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(details.seasons, key = { it.seasonNumber }) { season ->
+                            itemsIndexed(details.seasons, key = { _, it -> it.seasonNumber }) { idx, season ->
                                 TvButton(
                                     text = "${season.name} (${season.episodeCount})",
                                     isSelected = season.seasonNumber == selectedSeasonNumber,
+                                    modifier = Modifier.tvTrapHorizontalEdge(
+                                        isFirst = idx == 0,
+                                        isLast = idx == details.seasons.lastIndex
+                                    ),
                                     paddingValues = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                                     onClick = { onSelectSeason(season.seasonNumber) }
                                 )
