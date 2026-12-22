@@ -1,12 +1,17 @@
 package cz.webshare.tv.api
 
+import cz.webshare.tv.data.LocalCacheDb
 import cz.webshare.tv.model.CatalogItem
 import cz.webshare.tv.model.CatalogSection
 import cz.webshare.tv.model.EpisodeInfo
+import cz.webshare.tv.model.MediaAvailability
 import cz.webshare.tv.model.MediaDetails
 import cz.webshare.tv.model.MediaType
 import cz.webshare.tv.model.SeasonInfo
+import cz.webshare.tv.model.VideoQuality
+import cz.webshare.tv.model.WebshareDiscoveryOutcome
 import cz.webshare.tv.model.WebshareFile
+import cz.webshare.tv.stream.StreamResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -17,6 +22,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -36,9 +42,78 @@ class CatalogApi(
         private const val TMDB_IMG_POSTER = "https://image.tmdb.org/t/p/w500"
         private const val TMDB_IMG_BACKDROP = "https://image.tmdb.org/t/p/w1280"
         private const val CINEMETA_BASE = "https://v3-cinemeta.strem.io"
+
+        private val DIACRITICS_MAP = mapOf(
+            'á' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
+            'í' to 'i', 'ň' to 'n', 'ó' to 'o', 'ř' to 'r', 'š' to 's',
+            'ť' to 't', 'ú' to 'u', 'ů' to 'u', 'ý' to 'y', 'ž' to 'z',
+            'ľ' to 'l', 'ĺ' to 'l', 'ô' to 'o', 'ä' to 'a', 'ŕ' to 'r'
+        )
+        private val COMPOUND_JOIN_REGEX = Regex("(?<=\\p{L})[-\\s](?=\\p{L})")
+        private val SERIES_EP_REGEX = Regex("(?i)\\b(S\\d{1,2}E\\d{1,2}|\\d{1,2}x\\d{1,2})\\b")
+        private val DOT_UNDERSCORE_REGEX = Regex("[._]+")
+        private val FILENAME_CUT_REGEX = Regex("(?i)\\b((19[5-9]\\d|20[0-3]\\d)|S\\d{1,2}E\\d{1,2}|2160p|1080p|720p|480p|4K|UHD|BluRay|WEB-?DL|WEBRip|BDRip|DVDRip|HDRip|HEVC|x264|x265|H264|H265|CZ|SK|EN|CZE|DABING)\\b")
+        private val FILENAME_YEAR_REGEX = Regex("\\b(19[5-9]\\d|20[0-3]\\d)\\b")
+        private val WS_DISCOVERY_JUNK_REGEX = Regex("(?i)\\b(sample|trailer|ukazka|teaser|xxx|porn|porno|erotik|18\\+|camrip|tsrip|telesync)\\b")
+        private val BRACKETS_REGEX = Regex("[\\[\\]()]")
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "m4v")
+        private val QUERY_STOPWORDS = setOf("man", "men", "the", "and", "film", "movie", "serial", "series")
+        private val TMDB_GENRE_ID_TO_CZ = mapOf(
+            28 to "Akční",
+            12 to "Dobrodružný",
+            16 to "Animovaný",
+            35 to "Komedie",
+            80 to "Krimi",
+            99 to "Dokument",
+            18 to "Drama",
+            10751 to "Rodinný",
+            14 to "Fantasy",
+            36 to "Historický",
+            27 to "Horor",
+            10402 to "Hudební",
+            9648 to "Mystery",
+            10749 to "Romantický",
+            878 to "Sci-Fi",
+            10770 to "TV film",
+            53 to "Thriller",
+            10752 to "Válečný",
+            37 to "Western",
+            10759 to "Akční",
+            10762 to "Dětský",
+            10763 to "Zpravodajství",
+            10764 to "Reality",
+            10765 to "Sci-Fi & Fantasy",
+            10766 to "Telenovela",
+            10767 to "Talk show",
+            10768 to "Válečný"
+        )
     }
 
     private val curatedTmdbCache = ConcurrentHashMap<String, CatalogItem>()
+    private val seasonEpisodesCache = ConcurrentHashMap<String, List<EpisodeInfo>>()
+    private val collectionCache = ConcurrentHashMap<Int, Pair<String, List<CatalogItem>>>()
+
+    private fun currentYear(): Int = Calendar.getInstance().get(Calendar.YEAR)
+
+    private fun releaseCutoffDate(daysAgo: Int): String {
+        val cal = Calendar.getInstance()
+        if (daysAgo != 0) cal.add(Calendar.DAY_OF_YEAR, -daysAgo)
+        return "%04d-%02d-%02d".format(
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    private fun isChristmasSeason(): Boolean {
+        val cal = Calendar.getInstance()
+        val month = cal.get(Calendar.MONTH)
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        return (month == Calendar.NOVEMBER && day >= 15) ||
+            month == Calendar.DECEMBER ||
+            (month == Calendar.JANUARY && day <= 6)
+    }
 
     /**
      * Loads the Netflix-style home sections.
@@ -51,14 +126,40 @@ class CatalogApi(
             if (cleanKey.isNotEmpty()) {
                 val tmdbSections = runCatching { loadTmdbHomeSections(cleanKey) }.getOrNull()
                 if (!tmdbSections.isNullOrEmpty()) {
-                    val czSection = czechAndSlovakHitsSection()
-                    val enrichedCz = czSection.copy(
-                        items = enrichCuratedWithTmdb(czSection.items, cleanKey)
-                    )
-                    return@withContext tmdbSections + listOf(enrichedCz)
+                    return@withContext deduplicateAcrossSections(tmdbSections)
                 }
             }
-            loadCinemetaHomeSections()
+            deduplicateAcrossSections(loadCinemetaHomeSections())
+        }
+
+    /**
+     * Loads dedicated Movie sections for the "Filmy" tab.
+     */
+    suspend fun loadMoviesSections(tmdbApiKey: String): List<CatalogSection> =
+        withContext(Dispatchers.IO) {
+            val cleanKey = tmdbApiKey.trim()
+            if (cleanKey.isNotEmpty()) {
+                val tmdbMovies = runCatching { loadTmdbMoviesSections(cleanKey) }.getOrNull()
+                if (!tmdbMovies.isNullOrEmpty()) {
+                    return@withContext deduplicateAcrossSections(tmdbMovies)
+                }
+            }
+            deduplicateAcrossSections(loadCinemetaMoviesSections())
+        }
+
+    /**
+     * Loads dedicated TV Series sections for the "Seriály" tab.
+     */
+    suspend fun loadSeriesSections(tmdbApiKey: String): List<CatalogSection> =
+        withContext(Dispatchers.IO) {
+            val cleanKey = tmdbApiKey.trim()
+            if (cleanKey.isNotEmpty()) {
+                val tmdbSeries = runCatching { loadTmdbSeriesSections(cleanKey) }.getOrNull()
+                if (!tmdbSeries.isNullOrEmpty()) {
+                    return@withContext deduplicateAcrossSections(tmdbSeries)
+                }
+            }
+            deduplicateAcrossSections(loadCinemetaSeriesSections())
         }
 
     /**
@@ -77,7 +178,377 @@ class CatalogApi(
         }
 
     /**
-     * Fetches a larger library of items (up to ~60) when the user opens a category tile.
+     * Reverse Webshare discovery: queries Webshare for recent CZ releases, 4K HDR CZ movies,
+     * and top-rated CZ 1080p files, clusters them, maps each title back to TMDB via SQLite cache,
+     * and verifies exact stream availability + rich badges in one pass.
+     */
+    suspend fun loadWebshareDiscoverySections(
+        tmdbApiKey: String,
+        webshareApi: WebshareApi,
+        webshareToken: String,
+        cacheDb: LocalCacheDb,
+        streamResolver: StreamResolver
+    ): WebshareDiscoveryOutcome = withContext(Dispatchers.IO) {
+        val cleanKey = tmdbApiKey.trim()
+        if (cleanKey.isEmpty() || webshareToken.isBlank()) {
+            return@withContext WebshareDiscoveryOutcome(emptyList(), emptyList())
+        }
+        val year = currentYear()
+        val prevYear = year - 1
+
+        coroutineScope {
+            val recentFilesDef = async {
+                val queries = listOf(
+                    "CZ $year" to "recent",
+                    "dabing $year" to "recent",
+                    "CZ $prevYear" to "recent",
+                    "CZ $year" to ""
+                )
+                queries.map { (q, sort) ->
+                    async {
+                        webshareApi.searchVideos(
+                            query = q,
+                            token = webshareToken,
+                            sort = sort,
+                            limit = if (sort == "recent") 60 else 40
+                        ).getOrNull().orEmpty()
+                    }
+                }.awaitAll().flatten().distinctBy { it.ident }
+            }
+
+            val uhd4kFilesDef = async {
+                val queries = listOf(
+                    "2160p CZ" to "rating",
+                    "4K HDR CZ" to "rating",
+                    "UHD CZ" to "largest"
+                )
+                queries.map { (q, sort) ->
+                    async {
+                        webshareApi.searchVideos(
+                            query = q,
+                            token = webshareToken,
+                            sort = sort,
+                            limit = if (sort == "rating") 60 else 50
+                        ).getOrNull().orEmpty()
+                    }
+                }.awaitAll().flatten().distinctBy { it.ident }
+            }
+
+            val topRatedFilesDef = async {
+                val queries = listOf(
+                    "CZ dabing 1080p" to "rating",
+                    "CZ 1080p" to "rating"
+                )
+                queries.map { (q, sort) ->
+                    async {
+                        webshareApi.searchVideos(
+                            query = q,
+                            token = webshareToken,
+                            sort = sort,
+                            limit = 60
+                        ).getOrNull().orEmpty()
+                    }
+                }.awaitAll().flatten().distinctBy { it.ident }
+            }
+
+            val recentFiles = recentFilesDef.await()
+            val uhd4kFiles = uhd4kFilesDef.await()
+            val topRatedFiles = topRatedFilesDef.await()
+
+            val recentResult = resolveWebshareWaveToTmdb(
+                files = recentFiles,
+                minSizeBytes = 650L * 1024L * 1024L,
+                require4k = false,
+                apiKey = cleanKey,
+                cacheDb = cacheDb,
+                streamResolver = streamResolver
+            )
+            val uhd4kResult = resolveWebshareWaveToTmdb(
+                files = uhd4kFiles,
+                minSizeBytes = 4L * 1024L * 1024L * 1024L,
+                require4k = true,
+                apiKey = cleanKey,
+                cacheDb = cacheDb,
+                streamResolver = streamResolver
+            )
+            val topRatedResult = resolveWebshareWaveToTmdb(
+                files = topRatedFiles,
+                minSizeBytes = 800L * 1024L * 1024L,
+                require4k = false,
+                apiKey = cleanKey,
+                cacheDb = cacheDb,
+                streamResolver = streamResolver
+            )
+
+            val rawSections = buildList {
+                if (recentResult.first.isNotEmpty()) {
+                    add(CatalogSection("ws_recent_cz", "Novinky na Webshare v CZ", recentResult.first))
+                }
+                if (uhd4kResult.first.isNotEmpty()) {
+                    add(CatalogSection("ws_4k_cz", "4K UHD & HDR v češtině", uhd4kResult.first))
+                }
+                if (topRatedResult.first.isNotEmpty()) {
+                    add(CatalogSection("ws_top_rated", "Nejlépe hodnocené na Webshare", topRatedResult.first))
+                }
+            }
+
+            val dedupedSections = deduplicateAcrossSections(rawSections)
+            val allAvailabilities = (recentResult.second + uhd4kResult.second + topRatedResult.second)
+                .distinctBy { it.mediaId }
+
+            WebshareDiscoveryOutcome(
+                sections = dedupedSections,
+                availabilityEntries = allAvailabilities
+            )
+        }
+    }
+
+    private suspend fun resolveWebshareWaveToTmdb(
+        files: List<WebshareFile>,
+        minSizeBytes: Long,
+        require4k: Boolean,
+        apiKey: String,
+        cacheDb: LocalCacheDb,
+        streamResolver: StreamResolver
+    ): Pair<List<CatalogItem>, List<MediaAvailability>> = coroutineScope {
+        if (files.isEmpty()) return@coroutineScope emptyList<CatalogItem>() to emptyList()
+
+        data class WaveClusterKey(val normTitle: String, val year: Int?)
+        data class WaveCluster(
+            val displayTitle: String,
+            val normTitle: String,
+            val year: Int?,
+            val files: MutableList<WebshareFile>,
+            var maxNetVotes: Int
+        )
+
+        val clusters = linkedMapOf<WaveClusterKey, WaveCluster>()
+        for (file in files) {
+            if (file.passwordProtected || file.sizeBytes < minSizeBytes) continue
+            val ext = file.name.substringAfterLast('.', "").lowercase()
+            if (ext !in VIDEO_EXTENSIONS) continue
+            if (WS_DISCOVERY_JUNK_REGEX.containsMatchIn(file.name)) continue
+            if (SERIES_EP_REGEX.containsMatchIn(file.name)) continue
+            if (file.negVotes > file.posVotes + 2) continue
+
+            val extracted = extractCleanTitleAndYearFromFilename(file.name) ?: continue
+            if (extracted.third) continue // skip TV series episodes
+            val normTitle = normalizeForComparison(extracted.first)
+            if (normTitle.length < 2) continue
+
+            val netVotes = file.posVotes - file.negVotes
+            val key = WaveClusterKey(normTitle, extracted.second)
+            val existing = clusters[key]
+            if (existing == null) {
+                clusters[key] = WaveCluster(
+                    displayTitle = extracted.first,
+                    normTitle = normTitle,
+                    year = extracted.second,
+                    files = mutableListOf(file),
+                    maxNetVotes = netVotes
+                )
+            } else {
+                existing.files.add(file)
+                if (netVotes > existing.maxNetVotes) existing.maxNetVotes = netVotes
+            }
+        }
+
+        val rankedClusters = clusters.values
+            .sortedByDescending { it.maxNetVotes * 10 + it.files.size * 5 }
+            .take(26)
+
+        val resolvedItems = mutableListOf<CatalogItem>()
+        val availabilityEntries = mutableListOf<MediaAvailability>()
+        val seenIds = LinkedHashSet<String>()
+
+        for (chunk in rankedClusters.chunked(4)) {
+            val mapped = chunk.map { cluster ->
+                async {
+                    val normKey = "movie_${cluster.normTitle}_${cluster.year ?: 0}"
+                    val cached = cacheDb.getTmdbMapping(normKey)
+                    val tmdbItem = if (cached != null) {
+                        cached
+                    } else if (cacheDb.isTmdbMissCached(normKey)) {
+                        null
+                    } else {
+                        val found = runCatching {
+                            searchTmdbMovieStrict(cluster.displayTitle, cluster.normTitle, cluster.year, apiKey)
+                        }.getOrNull()
+                        if (found != null) {
+                            cacheDb.upsertTmdbMapping(normKey, found)
+                        } else {
+                            cacheDb.upsertTmdbMiss(normKey)
+                        }
+                        found
+                    }
+                    cluster to tmdbItem
+                }
+            }.awaitAll()
+
+            for ((cluster, item) in mapped) {
+                if (item == null || item.id in seenIds) continue
+                val matchedStreams = streamResolver.findMatchingStreams(item, cluster.files)
+                    .ifEmpty { streamResolver.findMatchingStreams(item, files) }
+                if (matchedStreams.isEmpty()) continue
+                val summary = streamResolver.summarizeAvailability(item.id, matchedStreams)
+                if (require4k && (summary.bestQuality != VideoQuality.UHD_4K || (!summary.hasCzDub && !summary.hasCzSub))) {
+                    continue
+                }
+                seenIds.add(item.id)
+                resolvedItems.add(item)
+                availabilityEntries.add(summary)
+                if (resolvedItems.size >= 20) break
+            }
+            if (resolvedItems.size >= 20) break
+        }
+
+        resolvedItems to availabilityEntries
+    }
+
+    private fun searchTmdbMovieStrict(
+        displayTitle: String,
+        normTitle: String,
+        year: Int?,
+        apiKey: String
+    ): CatalogItem? {
+        val encoded = URLEncoder.encode(displayTitle, "UTF-8")
+        val yearParam = year?.let { "&year=$it" } ?: ""
+        val primaryJson = getJson("$TMDB_BASE/search/movie?query=$encoded$yearParam&language=cs-CZ&include_adult=false&api_key=$apiKey")
+        val results = primaryJson?.optJSONArray("results")
+            ?.takeIf { it.length() > 0 }
+            ?: if (year != null) {
+                getJson("$TMDB_BASE/search/movie?query=$encoded&language=cs-CZ&include_adult=false&api_key=$apiKey")
+                    ?.optJSONArray("results")
+            } else {
+                null
+            }
+            ?: return null
+
+        val candidates = parseTmdbResultsArray(results, MediaType.MOVIE)
+        for (candidate in candidates.take(6)) {
+            if (candidate.posterUrl.isNullOrBlank()) continue
+            if (year != null && candidate.year != null && kotlin.math.abs(candidate.year - year) > 2) {
+                continue
+            }
+            if (isStrongTitleMatch(normTitle, candidate.title) || isStrongTitleMatch(normTitle, candidate.originalTitle)) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    private fun isStrongTitleMatch(normClusterTitle: String, candidateTitle: String): Boolean {
+        val normCandidate = normalizeForComparison(candidateTitle)
+        if (normCandidate.isEmpty() || normClusterTitle.isEmpty()) return false
+        val collapsedCluster = normClusterTitle.replace(" ", "")
+        val collapsedCandidate = normCandidate.replace(" ", "")
+        if (collapsedCluster == collapsedCandidate) return true
+
+        val clusterTokens = normClusterTitle.split(" ").filter { it.isNotEmpty() }
+        val candidateTokens = normCandidate.split(" ").filter { it.isNotEmpty() }
+        if (clusterTokens.isEmpty() || candidateTokens.isEmpty()) return false
+
+        val shorter = if (clusterTokens.size <= candidateTokens.size) clusterTokens else candidateTokens
+        val longerSet = if (clusterTokens.size <= candidateTokens.size) candidateTokens.toSet() else clusterTokens.toSet()
+
+        val matched = shorter.filter { it in longerSet }
+        val overlap = matched.size.toDouble() / shorter.size.toDouble()
+        val hasDistinctive = matched.any { it.length >= 3 && it !in QUERY_STOPWORDS }
+        return overlap >= 0.60 && hasDistinctive
+    }
+
+    private fun tmdbCategoryBaseSpec(sectionId: String, apiKey: String): Pair<String, MediaType>? {
+        val movieCutoff = releaseCutoffDate(30)
+        val tvCutoff = releaseCutoffDate(14)
+        val spec = when (sectionId) {
+            "christmas_movies" -> "$TMDB_BASE/discover/movie?with_keywords=207317&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "vod_releases" -> "$TMDB_BASE/discover/movie?with_release_type=4|5|6&primary_release_date.lte=${releaseCutoffDate(0)}&primary_release_date.gte=${releaseCutoffDate(365)}&vote_count.gte=80&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "streaming_cz_hits" -> "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=8|1899|384|337|1773|119|350&primary_release_date.lte=$movieCutoff&vote_count.gte=120&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "netflix_cz" -> "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=8&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "max_disney_cz" -> "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=1899|384|337|1773&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "netflix_series_cz" -> "$TMDB_BASE/discover/tv?watch_region=CZ&with_watch_providers=8&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "max_disney_series_cz" -> "$TMDB_BASE/discover/tv?watch_region=CZ&with_watch_providers=1899|384|337|1773&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "cz_sk_hits" -> "$TMDB_BASE/discover/movie?with_original_language=cs|sk&primary_release_date.lte=$movieCutoff&vote_count.gte=15&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "cz_sk_series" -> "$TMDB_BASE/discover/tv?with_original_language=cs|sk&vote_count.gte=5&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "trending_movies" -> "$TMDB_BASE/trending/movie/week?language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "trending_series" -> "$TMDB_BASE/trending/tv/week?language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "drama_movies" -> "$TMDB_BASE/discover/movie?with_genres=18&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "thriller_movies" -> "$TMDB_BASE/discover/movie?with_genres=53&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "crime_movies" -> "$TMDB_BASE/discover/movie?with_genres=80&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "fantasy_adventure_movies" -> "$TMDB_BASE/discover/movie?with_genres=14|12&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "horror_movies" -> "$TMDB_BASE/discover/movie?with_genres=27&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "documentary_movies" -> "$TMDB_BASE/discover/movie?with_genres=99&primary_release_date.lte=$movieCutoff&vote_count.gte=25&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "scifi_action" -> "$TMDB_BASE/discover/movie?with_genres=28,878&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "comedy_movies" -> "$TMDB_BASE/discover/movie?with_genres=35&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "top_movies" -> "$TMDB_BASE/movie/top_rated?language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "crime_series" -> "$TMDB_BASE/discover/tv?with_genres=80&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "scifi_fantasy_series" -> "$TMDB_BASE/discover/tv?with_genres=10765&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "drama_series" -> "$TMDB_BASE/discover/tv?with_genres=18&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "comedy_series" -> "$TMDB_BASE/discover/tv?with_genres=35&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "action_series" -> "$TMDB_BASE/discover/tv?with_genres=10759&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "doc_series" -> "$TMDB_BASE/discover/tv?with_genres=99&first_air_date.lte=$tvCutoff&vote_count.gte=20&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "top_series" -> "$TMDB_BASE/tv/top_rated?language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "kids_animated_movies" -> "$TMDB_BASE/discover/movie?with_genres=16,10751&include_adult=false&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "kids_adventure", "kids_family_movies" -> "$TMDB_BASE/discover/movie?with_genres=10751,12,14&include_adult=false&certification_country=US&certification.lte=PG-13&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            "kids_series" -> "$TMDB_BASE/discover/tv?with_genres=16,10751&include_adult=false&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.SERIES
+            "kids_curated_cz" -> "$TMDB_BASE/discover/movie?with_original_language=cs|sk&with_genres=10751|14|16&include_adult=false&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey" to MediaType.MOVIE
+            else -> return null
+        }
+        return spec
+    }
+
+    fun supportsCategoryPagination(sectionId: String, tmdbApiKey: String): Boolean {
+        val cleanKey = tmdbApiKey.trim()
+        return cleanKey.isNotEmpty() && tmdbCategoryBaseSpec(sectionId, cleanKey) != null
+    }
+
+    /**
+     * Loads a single page for a category grid (TMDB supports pages 1..10; Cinemeta returns page 1).
+     */
+    suspend fun loadCategoryPage(
+        sectionId: String,
+        page: Int,
+        tmdbApiKey: String
+    ): List<CatalogItem> = withContext(Dispatchers.IO) {
+        val cleanKey = tmdbApiKey.trim()
+        if (cleanKey.isNotEmpty()) {
+            val spec = tmdbCategoryBaseSpec(sectionId, cleanKey) ?: return@withContext emptyList()
+            if (page !in 1..10) return@withContext emptyList()
+            return@withContext runCatching {
+                fetchTmdbList("${spec.first}&page=$page", spec.second)
+            }.getOrDefault(emptyList())
+        }
+        if (page != 1) return@withContext emptyList()
+        val (url, type) = when (sectionId) {
+            "christmas_movies" -> "$CINEMETA_BASE/catalog/movie/top/search=Christmas.json" to MediaType.MOVIE
+            "top_movies", "trending_movies", "streaming_cz_hits", "netflix_cz", "max_disney_cz" -> "$CINEMETA_BASE/catalog/movie/top.json" to MediaType.MOVIE
+            "drama_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Drama.json" to MediaType.MOVIE
+            "thriller_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Thriller.json" to MediaType.MOVIE
+            "crime_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Crime.json" to MediaType.MOVIE
+            "fantasy_adventure_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Fantasy.json" to MediaType.MOVIE
+            "horror_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Horror.json" to MediaType.MOVIE
+            "scifi_action" -> "$CINEMETA_BASE/catalog/movie/top/genre=Sci-Fi.json" to MediaType.MOVIE
+            "documentary_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Documentary.json" to MediaType.MOVIE
+            "comedy_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Comedy.json" to MediaType.MOVIE
+            "top_series", "trending_series", "netflix_series_cz", "max_disney_series_cz" -> "$CINEMETA_BASE/catalog/series/top.json" to MediaType.SERIES
+            "crime_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Crime.json" to MediaType.SERIES
+            "scifi_fantasy_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Sci-Fi.json" to MediaType.SERIES
+            "drama_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Drama.json" to MediaType.SERIES
+            "comedy_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Comedy.json" to MediaType.SERIES
+            "action_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Action.json" to MediaType.SERIES
+            "doc_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Documentary.json" to MediaType.SERIES
+            "recent_movies", "vod_releases" -> "$CINEMETA_BASE/catalog/movie/year/year=${currentYear()}.json" to MediaType.MOVIE
+            "kids_animated_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Animation.json" to MediaType.MOVIE
+            "kids_adventure", "kids_family_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Family.json" to MediaType.MOVIE
+            "kids_series" -> "$CINEMETA_BASE/catalog/series/top/genre=Animation.json" to MediaType.SERIES
+            else -> return@withContext emptyList()
+        }
+        runCatching { fetchCinemetaCatalog(url, type, limit = 60) }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Fetches the initial expanded library (~40-60 items) when the user opens a category tile.
+     * Further pages are loaded incrementally via [loadCategoryPage].
      */
     suspend fun loadExpandedCategoryItems(
         sectionId: String,
@@ -85,46 +556,14 @@ class CatalogApi(
         baseItems: List<CatalogItem>
     ): List<CatalogItem> = withContext(Dispatchers.IO) {
         val cleanKey = tmdbApiKey.trim()
-        val extra: List<CatalogItem> = if (cleanKey.isNotEmpty()) {
-            val (baseUrl, type) = when (sectionId) {
-                "christmas_movies" -> "$TMDB_BASE/discover/movie?with_keywords=207317&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "trending_movies" -> "$TMDB_BASE/trending/movie/week?language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "trending_series" -> "$TMDB_BASE/trending/tv/week?language=cs-CZ&api_key=$cleanKey" to MediaType.SERIES
-                "drama_movies" -> "$TMDB_BASE/discover/movie?with_genres=18&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "thriller_movies" -> "$TMDB_BASE/discover/movie?with_genres=53&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "documentary_movies" -> "$TMDB_BASE/discover/movie?with_genres=99&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "scifi_action" -> "$TMDB_BASE/discover/movie?with_genres=28,878&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "comedy_movies" -> "$TMDB_BASE/discover/movie?with_genres=35&sort_by=popularity.desc&language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                "top_movies" -> "$TMDB_BASE/movie/top_rated?language=cs-CZ&api_key=$cleanKey" to MediaType.MOVIE
-                else -> null to MediaType.MOVIE
-            }
-            if (baseUrl != null) {
-                coroutineScope {
-                    val p1 = async { fetchTmdbList("$baseUrl&page=1", type) }
-                    val p2 = async { fetchTmdbList("$baseUrl&page=2", type) }
-                    val p3 = async { fetchTmdbList("$baseUrl&page=3", type) }
-                    p1.await() + p2.await() + p3.await()
-                }
-            } else {
-                emptyList()
+        val extra: List<CatalogItem> = if (cleanKey.isNotEmpty() && tmdbCategoryBaseSpec(sectionId, cleanKey) != null) {
+            coroutineScope {
+                val p1 = async { loadCategoryPage(sectionId, page = 1, tmdbApiKey = cleanKey) }
+                val p2 = async { loadCategoryPage(sectionId, page = 2, tmdbApiKey = cleanKey) }
+                p1.await() + p2.await()
             }
         } else {
-            val (url, type) = when (sectionId) {
-                "christmas_movies" -> "$CINEMETA_BASE/catalog/movie/top/search=Christmas.json" to MediaType.MOVIE
-                "top_movies" -> "$CINEMETA_BASE/catalog/movie/top.json" to MediaType.MOVIE
-                "drama_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Drama.json" to MediaType.MOVIE
-                "thriller_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Thriller.json" to MediaType.MOVIE
-                "documentary_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Documentary.json" to MediaType.MOVIE
-                "comedy_movies" -> "$CINEMETA_BASE/catalog/movie/top/genre=Comedy.json" to MediaType.MOVIE
-                "top_series" -> "$CINEMETA_BASE/catalog/series/top.json" to MediaType.SERIES
-                "recent_movies" -> "$CINEMETA_BASE/catalog/movie/year/year=2024.json" to MediaType.MOVIE
-                else -> null to MediaType.MOVIE
-            }
-            if (url != null) {
-                runCatching { fetchCinemetaCatalog(url, type, limit = 60) }.getOrDefault(emptyList())
-            } else {
-                emptyList()
-            }
+            loadCategoryPage(sectionId, page = 1, tmdbApiKey = cleanKey)
         }
         mergeUniqueCatalogItems(baseItems, extra)
     }
@@ -142,13 +581,14 @@ class CatalogApi(
         query: String,
         tmdbApiKey: String,
         webshareApi: WebshareApi,
-        webshareToken: String?
+        webshareToken: String?,
+        cacheDb: LocalCacheDb? = null
     ): CatalogSearchOutcome = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext CatalogSearchOutcome(emptyList(), emptyList())
 
         val deaccented = stripDiacritics(trimmed)
-        val compound = trimmed.replace(Regex("(?<=\\p{L})[-\\s](?=\\p{L})"), "")
+        val compound = trimmed.replace(COMPOUND_JOIN_REGEX, "")
         val webshareQueries = linkedSetOf(trimmed, deaccented)
         if (compound.length >= 4 && !compound.equals(trimmed, ignoreCase = true)) {
             webshareQueries.add(stripDiacritics(compound))
@@ -187,8 +627,33 @@ class CatalogApi(
             val dbItems = dbDeferred.await()
             val wsFiles = wsDeferred.awaitAll().flatten().distinctBy { it.ident }
 
-            val clusteredWsItems = clusterWebshareFilesIntoCatalogItems(trimmed, wsFiles, dbItems)
-            val items = (dbItems + clusteredWsItems).distinctBy {
+            val rawClusteredWsItems = clusterWebshareFilesIntoCatalogItems(trimmed, wsFiles, dbItems)
+            val enrichedWsItems = if (cleanKey.isNotEmpty() && rawClusteredWsItems.isNotEmpty()) {
+                val head = rawClusteredWsItems.take(6).map { wsCard ->
+                    async {
+                        if (wsCard.type != MediaType.MOVIE) return@async wsCard
+                        val normTitle = normalizeForComparison(wsCard.title)
+                        val normKey = "movie_${normTitle}_${wsCard.year ?: 0}"
+                        cacheDb?.getTmdbMapping(normKey)?.let { return@async it }
+                        if (cacheDb?.isTmdbMissCached(normKey) == true) return@async wsCard
+                        val matched = runCatching {
+                            searchTmdbMovieStrict(wsCard.title, normTitle, wsCard.year, cleanKey)
+                        }.getOrNull()
+                        if (matched != null) {
+                            cacheDb?.upsertTmdbMapping(normKey, matched)
+                            matched
+                        } else {
+                            cacheDb?.upsertTmdbMiss(normKey)
+                            wsCard
+                        }
+                    }
+                }.awaitAll()
+                head + rawClusteredWsItems.drop(6)
+            } else {
+                rawClusteredWsItems
+            }
+
+            val items = (dbItems + enrichedWsItems).distinctBy {
                 "${it.type}_${normalizeForComparison(it.title).replace(" ", "")}_${it.year ?: 0}"
             }
             CatalogSearchOutcome(items = items, webshareFiles = wsFiles)
@@ -196,16 +661,10 @@ class CatalogApi(
     }
 
     private fun stripDiacritics(text: String): String {
-        val map = mapOf(
-            'á' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
-            'í' to 'i', 'ň' to 'n', 'ó' to 'o', 'ř' to 'r', 'š' to 's',
-            'ť' to 't', 'ú' to 'u', 'ů' to 'u', 'ý' to 'y', 'ž' to 'z',
-            'ľ' to 'l', 'ĺ' to 'l', 'ô' to 'o', 'ä' to 'a', 'ŕ' to 'r'
-        )
         return buildString(text.length) {
             for (ch in text) {
                 val lower = ch.lowercaseChar()
-                val mapped = map[lower]
+                val mapped = DIACRITICS_MAP[lower]
                 if (mapped != null) append(if (ch.isUpperCase()) mapped.uppercaseChar() else mapped) else append(ch)
             }
         }
@@ -256,9 +715,27 @@ class CatalogApi(
     // -------------------------------------------------------------------------
 
     private suspend fun loadTmdbHomeSections(apiKey: String): List<CatalogSection> = coroutineScope {
-        val christmasDef = async {
+        val movieCutoff = releaseCutoffDate(30)
+        val showChristmas = isChristmasSeason()
+
+        val christmasDef = if (showChristmas) {
+            async {
+                fetchTmdbList(
+                    "$TMDB_BASE/discover/movie?with_keywords=207317&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                    MediaType.MOVIE
+                )
+            }
+        } else null
+
+        val vodReleasesDef = async {
             fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_keywords=207317&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                "$TMDB_BASE/discover/movie?with_release_type=4|5|6&primary_release_date.lte=${releaseCutoffDate(0)}&primary_release_date.gte=${releaseCutoffDate(365)}&vote_count.gte=80&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val streamingCzDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=8|1899|384|337|1773|119|350&primary_release_date.lte=$movieCutoff&vote_count.gte=120&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
                 MediaType.MOVIE
             )
         }
@@ -268,33 +745,35 @@ class CatalogApi(
         val popularSeriesDef = async {
             fetchTmdbList("$TMDB_BASE/trending/tv/week?language=cs-CZ&api_key=$apiKey", MediaType.SERIES)
         }
-        val dramaDef = async {
+        val czMoviesDef = async { loadDynamicCzSkMovies(apiKey) }
+        val czSeriesDef = async { loadDynamicCzSkSeries(apiKey) }
+        val sciFiActionDef = async {
             fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_genres=18&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                "$TMDB_BASE/discover/movie?with_genres=28,878&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
                 MediaType.MOVIE
             )
         }
         val thrillerDef = async {
             fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_genres=53&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                "$TMDB_BASE/discover/movie?with_genres=53&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
                 MediaType.MOVIE
             )
         }
-        val documentaryDef = async {
+        val dramaDef = async {
             fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_genres=99&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
-                MediaType.MOVIE
-            )
-        }
-        val sciFiActionDef = async {
-            fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_genres=28,878&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                "$TMDB_BASE/discover/movie?with_genres=18&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
                 MediaType.MOVIE
             )
         }
         val comedyDef = async {
             fetchTmdbList(
-                "$TMDB_BASE/discover/movie?with_genres=35&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                "$TMDB_BASE/discover/movie?with_genres=35&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val documentaryDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=99&primary_release_date.lte=$movieCutoff&vote_count.gte=25&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
                 MediaType.MOVIE
             )
         }
@@ -302,38 +781,291 @@ class CatalogApi(
             fetchTmdbList("$TMDB_BASE/movie/top_rated?language=cs-CZ&api_key=$apiKey", MediaType.MOVIE)
         }
 
-        val curatedChristmas = enrichCuratedWithTmdb(christmasMoviesSection().items, apiKey)
-        val tmdbChristmas = christmasDef.await()
-        val combinedChristmas = mergeUniqueCatalogItems(curatedChristmas, tmdbChristmas)
+        val combinedChristmas = if (showChristmas && christmasDef != null) {
+            val curatedChristmas = enrichCuratedWithTmdb(christmasMoviesSection().items, apiKey)
+            mergeUniqueCatalogItems(curatedChristmas, christmasDef.await())
+        } else {
+            emptyList()
+        }
 
         buildList {
             if (combinedChristmas.isNotEmpty()) {
                 add(CatalogSection("christmas_movies", "Vánoční filmy a pohádky", combinedChristmas))
             }
+            val vodReleases = vodReleasesDef.await()
+            if (vodReleases.isNotEmpty()) {
+                add(CatalogSection("vod_releases", "Novinky v HD a 4K", vodReleases))
+            }
             val trending = trendingMoviesDef.await()
             if (trending.isNotEmpty()) add(CatalogSection("trending_movies", "Trendy filmy týdne", trending))
+
+            val streamingCz = streamingCzDef.await()
+            if (streamingCz.isNotEmpty()) {
+                add(CatalogSection("streaming_cz_hits", "Hity na Netflixu, Maxu a Disney+", streamingCz))
+            }
 
             val series = popularSeriesDef.await()
             if (series.isNotEmpty()) add(CatalogSection("trending_series", "Populární seriály", series))
 
-            val drama = dramaDef.await()
-            if (drama.isNotEmpty()) add(CatalogSection("drama_movies", "Drama", drama))
+            val czMovies = czMoviesDef.await()
+            if (czMovies.isNotEmpty()) add(CatalogSection("cz_sk_hits", "České a slovenské filmové hity", czMovies))
 
-            val thriller = thrillerDef.await()
-            if (thriller.isNotEmpty()) add(CatalogSection("thriller_movies", "Thriller a napětí", thriller))
-
-            val docs = documentaryDef.await()
-            if (docs.isNotEmpty()) add(CatalogSection("documentary_movies", "Dokumenty", docs))
+            val czSeries = czSeriesDef.await()
+            if (czSeries.isNotEmpty()) add(CatalogSection("cz_sk_series", "Oblíbené české seriály", czSeries))
 
             val sciFi = sciFiActionDef.await()
             if (sciFi.isNotEmpty()) add(CatalogSection("scifi_action", "Akční a Sci-Fi trháky", sciFi))
 
+            val thriller = thrillerDef.await()
+            if (thriller.isNotEmpty()) add(CatalogSection("thriller_movies", "Thriller a napětí", thriller))
+
+            val drama = dramaDef.await()
+            if (drama.isNotEmpty()) add(CatalogSection("drama_movies", "Drama", drama))
+
             val comedy = comedyDef.await()
             if (comedy.isNotEmpty()) add(CatalogSection("comedy_movies", "Komedie", comedy))
+
+            val docs = documentaryDef.await()
+            if (docs.isNotEmpty()) add(CatalogSection("documentary_movies", "Dokumenty", docs))
 
             val top = topMoviesDef.await()
             if (top.isNotEmpty()) add(CatalogSection("top_movies", "Nejlépe hodnocené filmy", top))
         }
+    }
+
+    private suspend fun loadTmdbMoviesSections(apiKey: String): List<CatalogSection> = coroutineScope {
+        val movieCutoff = releaseCutoffDate(30)
+        val showChristmas = isChristmasSeason()
+
+        val christmasDef = if (showChristmas) {
+            async {
+                fetchTmdbList(
+                    "$TMDB_BASE/discover/movie?with_keywords=207317&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                    MediaType.MOVIE
+                )
+            }
+        } else null
+        val trendingDef = async {
+            fetchTmdbList("$TMDB_BASE/trending/movie/week?language=cs-CZ&api_key=$apiKey", MediaType.MOVIE)
+        }
+        val vodReleasesDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_release_type=4|5|6&primary_release_date.lte=${releaseCutoffDate(0)}&primary_release_date.gte=${releaseCutoffDate(365)}&vote_count.gte=80&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val netflixCzDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=8&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val maxDisneyCzDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?watch_region=CZ&with_watch_providers=1899|384|337|1773&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val czMoviesDef = async { loadDynamicCzSkMovies(apiKey) }
+        val sciFiActionDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=28,878&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val thrillerDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=53&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val crimeDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=80&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val comedyDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=35&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val dramaDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=18&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val fantasyDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=14|12&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val horrorDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=27&primary_release_date.lte=$movieCutoff&vote_count.gte=100&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val docsDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_genres=99&primary_release_date.lte=$movieCutoff&vote_count.gte=25&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        val topDef = async {
+            fetchTmdbList("$TMDB_BASE/movie/top_rated?language=cs-CZ&api_key=$apiKey", MediaType.MOVIE)
+        }
+
+        val combinedChristmas = if (showChristmas && christmasDef != null) {
+            val curatedChristmas = enrichCuratedWithTmdb(christmasMoviesSection().items, apiKey)
+            mergeUniqueCatalogItems(curatedChristmas, christmasDef.await())
+        } else {
+            emptyList()
+        }
+
+        buildList {
+            if (combinedChristmas.isNotEmpty()) {
+                add(CatalogSection("christmas_movies", "Vánoční filmy a pohádky", combinedChristmas))
+            }
+            val trending = trendingDef.await()
+            if (trending.isNotEmpty()) add(CatalogSection("trending_movies", "Trendy filmy týdne", trending))
+            val vod = vodReleasesDef.await()
+            if (vod.isNotEmpty()) add(CatalogSection("vod_releases", "Novinky v HD a 4K", vod))
+            val netflix = netflixCzDef.await()
+            if (netflix.isNotEmpty()) add(CatalogSection("netflix_cz", "Filmy na Netflixu", netflix))
+            val maxDisney = maxDisneyCzDef.await()
+            if (maxDisney.isNotEmpty()) add(CatalogSection("max_disney_cz", "Max, Disney+ & SkyShowtime", maxDisney))
+            val cz = czMoviesDef.await()
+            if (cz.isNotEmpty()) add(CatalogSection("cz_sk_hits", "České a slovenské filmové hity", cz))
+            val sciFi = sciFiActionDef.await()
+            if (sciFi.isNotEmpty()) add(CatalogSection("scifi_action", "Akční a Sci-Fi trháky", sciFi))
+            val thriller = thrillerDef.await()
+            if (thriller.isNotEmpty()) add(CatalogSection("thriller_movies", "Thriller a napětí", thriller))
+            val crime = crimeDef.await()
+            if (crime.isNotEmpty()) add(CatalogSection("crime_movies", "Krimi a detektivky", crime))
+            val comedy = comedyDef.await()
+            if (comedy.isNotEmpty()) add(CatalogSection("comedy_movies", "Komedie", comedy))
+            val drama = dramaDef.await()
+            if (drama.isNotEmpty()) add(CatalogSection("drama_movies", "Drama", drama))
+            val fantasy = fantasyDef.await()
+            if (fantasy.isNotEmpty()) add(CatalogSection("fantasy_adventure_movies", "Fantasy a dobrodružné", fantasy))
+            val horror = horrorDef.await()
+            if (horror.isNotEmpty()) add(CatalogSection("horror_movies", "Horory", horror))
+            val docs = docsDef.await()
+            if (docs.isNotEmpty()) add(CatalogSection("documentary_movies", "Dokumenty", docs))
+            val top = topDef.await()
+            if (top.isNotEmpty()) add(CatalogSection("top_movies", "Nejlépe hodnocené filmy", top))
+        }
+    }
+
+    private suspend fun loadTmdbSeriesSections(apiKey: String): List<CatalogSection> = coroutineScope {
+        val tvCutoff = releaseCutoffDate(14)
+
+        val trendingDef = async {
+            fetchTmdbList("$TMDB_BASE/trending/tv/week?language=cs-CZ&api_key=$apiKey", MediaType.SERIES)
+        }
+        val netflixSeriesDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?watch_region=CZ&with_watch_providers=8&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val maxDisneySeriesDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?watch_region=CZ&with_watch_providers=1899|384|337|1773&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val czSeriesDef = async { loadDynamicCzSkSeries(apiKey) }
+        val crimeDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=80&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val sciFiDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=10765&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val dramaDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=18&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val comedyDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=35&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val actionDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=10759&first_air_date.lte=$tvCutoff&vote_count.gte=50&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val docDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_genres=99&first_air_date.lte=$tvCutoff&vote_count.gte=20&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        val topDef = async {
+            fetchTmdbList("$TMDB_BASE/tv/top_rated?language=cs-CZ&api_key=$apiKey", MediaType.SERIES)
+        }
+
+        buildList {
+            val trending = trendingDef.await()
+            if (trending.isNotEmpty()) add(CatalogSection("trending_series", "Populární seriály", trending))
+            val netflix = netflixSeriesDef.await()
+            if (netflix.isNotEmpty()) add(CatalogSection("netflix_series_cz", "Seriály na Netflixu", netflix))
+            val maxDisney = maxDisneySeriesDef.await()
+            if (maxDisney.isNotEmpty()) add(CatalogSection("max_disney_series_cz", "Max, Disney+ & SkyShowtime", maxDisney))
+            val cz = czSeriesDef.await()
+            if (cz.isNotEmpty()) add(CatalogSection("cz_sk_series", "Oblíbené české seriály", cz))
+            val crime = crimeDef.await()
+            if (crime.isNotEmpty()) add(CatalogSection("crime_series", "Krimi a detektivní seriály", crime))
+            val sciFi = sciFiDef.await()
+            if (sciFi.isNotEmpty()) add(CatalogSection("scifi_fantasy_series", "Sci-Fi a Fantasy seriály", sciFi))
+            val drama = dramaDef.await()
+            if (drama.isNotEmpty()) add(CatalogSection("drama_series", "Dramatické seriály", drama))
+            val comedy = comedyDef.await()
+            if (comedy.isNotEmpty()) add(CatalogSection("comedy_series", "Komediální seriály", comedy))
+            val action = actionDef.await()
+            if (action.isNotEmpty()) add(CatalogSection("action_series", "Akční a dobrodružné", action))
+            val docs = docDef.await()
+            if (docs.isNotEmpty()) add(CatalogSection("doc_series", "Dokumentární seriály", docs))
+            val top = topDef.await()
+            if (top.isNotEmpty()) add(CatalogSection("top_series", "Nejlépe hodnocené seriály", top))
+        }
+    }
+
+    private suspend fun loadDynamicCzSkMovies(apiKey: String): List<CatalogItem> = coroutineScope {
+        val curatedDef = async { enrichCuratedWithTmdb(czechAndSlovakHitsSection().items, apiKey) }
+        val tmdbDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/movie?with_original_language=cs|sk&primary_release_date.lte=${releaseCutoffDate(30)}&vote_count.gte=15&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.MOVIE
+            )
+        }
+        mergeUniqueCatalogItems(curatedDef.await(), tmdbDef.await())
+    }
+
+    private suspend fun loadDynamicCzSkSeries(apiKey: String): List<CatalogItem> = coroutineScope {
+        val curatedDef = async { enrichCuratedWithTmdb(czechAndSlovakSeriesSection().items, apiKey) }
+        val tmdbDef = async {
+            fetchTmdbList(
+                "$TMDB_BASE/discover/tv?with_original_language=cs|sk&vote_count.gte=5&sort_by=popularity.desc&language=cs-CZ&api_key=$apiKey",
+                MediaType.SERIES
+            )
+        }
+        mergeUniqueCatalogItems(curatedDef.await(), tmdbDef.await())
     }
 
     private suspend fun loadTmdbKidsSections(apiKey: String): List<CatalogSection> = coroutineScope {
@@ -442,7 +1174,60 @@ class CatalogApi(
         val url = "$TMDB_BASE/search/multi?query=$encoded&language=cs-CZ&include_adult=false&api_key=$apiKey"
         val json = getJson(url) ?: return emptyList()
         val results = json.optJSONArray("results") ?: return emptyList()
-        return parseTmdbResultsArray(results, MediaType.MOVIE)
+        val regularItems = parseTmdbResultsArray(results, MediaType.MOVIE)
+
+        // Check for a matching actor/director in top 4 results to include their filmography
+        var personId: Int? = null
+        val knownForItems = mutableListOf<CatalogItem>()
+        for (i in 0 until minOf(4, results.length())) {
+            val obj = results.optJSONObject(i) ?: continue
+            if (obj.optString("media_type") == "person") {
+                val id = obj.optInt("id", 0)
+                if (id > 0) {
+                    personId = id
+                    obj.optJSONArray("known_for")?.let { kf ->
+                        knownForItems.addAll(parseTmdbResultsArray(kf, MediaType.MOVIE))
+                    }
+                    break
+                }
+            }
+        }
+
+        val personCredits = if (personId != null) {
+            fetchTmdbPersonCredits(personId, apiKey)
+        } else {
+            emptyList()
+        }
+
+        return mergeUniqueCatalogItems(regularItems, knownForItems + personCredits)
+    }
+
+    private fun fetchTmdbPersonCredits(personId: Int, apiKey: String): List<CatalogItem> {
+        val json = getJson("$TMDB_BASE/person/$personId/combined_credits?language=cs-CZ&api_key=$apiKey")
+            ?: return emptyList()
+        val scored = mutableListOf<Pair<Double, CatalogItem>>()
+
+        fun collectCredits(arr: JSONArray?, filterDirectorOnly: Boolean) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (filterDirectorOnly && obj.optString("job") != "Director") continue
+                val popularity = obj.optDouble("popularity", 0.0).takeIf { !it.isNaN() } ?: 0.0
+                val singleArr = JSONArray().put(obj)
+                val parsed = parseTmdbResultsArray(singleArr, MediaType.MOVIE).firstOrNull() ?: continue
+                if (parsed.posterUrl.isNullOrBlank()) continue
+                scored.add(popularity to parsed)
+            }
+        }
+
+        collectCredits(json.optJSONArray("cast"), filterDirectorOnly = false)
+        collectCredits(json.optJSONArray("crew"), filterDirectorOnly = true)
+
+        return scored
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .distinctBy { it.id }
+            .take(20)
     }
 
     private fun parseTmdbResultsArray(results: JSONArray, fallbackType: MediaType): List<CatalogItem> {
@@ -468,6 +1253,18 @@ class CatalogApi(
             val posterPath = obj.optString("poster_path", "").takeIf { it.startsWith("/") }
             val backdropPath = obj.optString("backdrop_path", "").takeIf { it.startsWith("/") }
             val rating = obj.optDouble("vote_average", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+            val genreIdsArr = obj.optJSONArray("genre_ids")
+            val genres = mutableListOf<String>()
+            if (genreIdsArr != null) {
+                for (g in 0 until genreIdsArr.length()) {
+                    val gId = genreIdsArr.optInt(g, -1)
+                    val gName = TMDB_GENRE_ID_TO_CZ[gId]
+                    if (gName != null && gName !in genres) {
+                        genres.add(gName)
+                    }
+                    if (genres.size >= 3) break
+                }
+            }
 
             items.add(
                 CatalogItem(
@@ -480,7 +1277,8 @@ class CatalogApi(
                     overview = overview.ifEmpty { "$title (${year ?: ""}) – dostupné ke streamování přes Webshare VIP." },
                     posterUrl = posterPath?.let { "$TMDB_IMG_POSTER$it" },
                     backdropUrl = backdropPath?.let { "$TMDB_IMG_BACKDROP$it" } ?: posterPath?.let { "$TMDB_IMG_POSTER$it" },
-                    rating = rating
+                    rating = rating,
+                    genres = genres
                 )
             )
         }
@@ -490,7 +1288,7 @@ class CatalogApi(
     private fun getTmdbDetails(item: CatalogItem, apiKey: String): MediaDetails {
         val tmdbId = item.tmdbId ?: return MediaDetails(item)
         val endpoint = if (item.type == MediaType.SERIES) "tv" else "movie"
-        val json = getJson("$TMDB_BASE/$endpoint/$tmdbId?language=cs-CZ&append_to_response=credits&api_key=$apiKey")
+        val json = getJson("$TMDB_BASE/$endpoint/$tmdbId?language=cs-CZ&append_to_response=credits,recommendations,similar,alternative_titles&api_key=$apiKey")
             ?: return MediaDetails(item)
 
         val genresArr = json.optJSONArray("genres")
@@ -508,15 +1306,112 @@ class CatalogApi(
                 castArr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotEmpty() }?.let { cast.add(it) }
             }
         }
+        val director: String? = if (item.type == MediaType.SERIES) {
+            json.optJSONArray("created_by")?.optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() }
+        } else {
+            val crewArr = json.optJSONObject("credits")?.optJSONArray("crew")
+            var foundDirector: String? = null
+            if (crewArr != null) {
+                for (i in 0 until crewArr.length()) {
+                    val member = crewArr.optJSONObject(i) ?: continue
+                    if (member.optString("job") == "Director") {
+                        foundDirector = member.optString("name").takeIf { it.isNotBlank() }
+                        break
+                    }
+                }
+            }
+            foundDirector
+        }
+
+        val czOverview = json.optString("overview").trim()
+        val hasRealItemOverview = item.overview.isNotBlank() &&
+            !item.overview.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
+        val resolvedOverview = when {
+            czOverview.isNotEmpty() -> czOverview
+            hasRealItemOverview -> item.overview
+            else -> {
+                val enJson = getJson("$TMDB_BASE/$endpoint/$tmdbId?language=en-US&api_key=$apiKey")
+                enJson?.optString("overview")?.trim()?.takeIf { it.isNotEmpty() } ?: item.overview
+            }
+        }
 
         val updatedItem = item.copy(
             genres = if (genres.isNotEmpty()) genres else item.genres,
             runtimeMinutes = runtime ?: item.runtimeMinutes,
-            overview = json.optString("overview").takeIf { it.isNotEmpty() } ?: item.overview
+            overview = resolvedOverview
         )
 
+        // Alternative titles (CZ/SK/US/GB) to boost StreamResolver hit rate
+        val altTitles = mutableListOf<String>()
+        val altKey = if (item.type == MediaType.SERIES) "results" else "titles"
+        val altArr = json.optJSONObject("alternative_titles")?.optJSONArray(altKey)
+        if (altArr != null) {
+            val allowedCountries = setOf("CZ", "SK", "US", "GB")
+            val normPrimary = normalizeForComparison(updatedItem.title)
+            val normOrig = normalizeForComparison(updatedItem.originalTitle)
+            for (i in 0 until altArr.length()) {
+                val obj = altArr.optJSONObject(i) ?: continue
+                val country = obj.optString("iso_3166_1", "")
+                if (country !in allowedCountries) continue
+                val alt = obj.optString("title", "").trim()
+                if (alt.length < 2) continue
+                val normAlt = normalizeForComparison(alt)
+                if (normAlt == normPrimary || normAlt == normOrig) continue
+                if (altTitles.none { normalizeForComparison(it) == normAlt }) {
+                    altTitles.add(alt)
+                }
+                if (altTitles.size >= 4) break
+            }
+        }
+
+        // Similar & Recommended items from the same single TMDB call
+        val recArr = json.optJSONObject("recommendations")?.optJSONArray("results")
+        val simArr = json.optJSONObject("similar")?.optJSONArray("results")
+        val recItems = if (recArr != null) parseTmdbResultsArray(recArr, item.type) else emptyList()
+        val simItems = if (simArr != null) parseTmdbResultsArray(simArr, item.type) else emptyList()
+        val similarItems = mergeUniqueCatalogItems(recItems, simItems)
+            .filter { it.tmdbId != tmdbId && !it.posterUrl.isNullOrBlank() }
+            .take(16)
+
+        // Movie collection / franchise (cached in memory for instant trilogy browsing)
+        var collectionName: String? = null
+        var collectionItems: List<CatalogItem> = emptyList()
+        if (item.type == MediaType.MOVIE) {
+            val colObj = json.optJSONObject("belongs_to_collection")
+            val colId = colObj?.optInt("id", 0) ?: 0
+            if (colId > 0) {
+                val cachedCol = collectionCache[colId]
+                if (cachedCol != null) {
+                    collectionName = cachedCol.first
+                    collectionItems = cachedCol.second
+                } else {
+                    val colJson = getJson("$TMDB_BASE/collection/$colId?language=cs-CZ&api_key=$apiKey")
+                    val partsArr = colJson?.optJSONArray("parts")
+                    if (colJson != null && partsArr != null) {
+                        val name = colJson.optString("name").ifEmpty { colObj?.optString("name").orEmpty() }
+                        val parts = parseTmdbResultsArray(partsArr, MediaType.MOVIE)
+                            .filter { !it.posterUrl.isNullOrBlank() }
+                            .sortedBy { it.year ?: Int.MAX_VALUE }
+                        if (parts.size > 1) {
+                            collectionCache[colId] = name to parts
+                            collectionName = name
+                            collectionItems = parts
+                        }
+                    }
+                }
+            }
+        }
+
         if (item.type != MediaType.SERIES) {
-            return MediaDetails(item = updatedItem, cast = cast)
+            return MediaDetails(
+                item = updatedItem,
+                cast = cast,
+                director = director,
+                collectionName = collectionName,
+                collectionItems = collectionItems,
+                similarItems = similarItems,
+                alternativeTitles = altTitles
+            )
         }
 
         val seasonsArr = json.optJSONArray("seasons")
@@ -534,30 +1429,13 @@ class CatalogApi(
             }
         }
 
-        for (season in seasons.take(8)) {
-            val sJson = getJson("$TMDB_BASE/tv/$tmdbId/season/${season.seasonNumber}?language=cs-CZ&api_key=$apiKey")
-            val epArr = sJson?.optJSONArray("episodes")
-            val eps = mutableListOf<EpisodeInfo>()
-            if (epArr != null) {
-                for (j in 0 until epArr.length()) {
-                    val eObj = epArr.optJSONObject(j) ?: continue
-                    val epNum = eObj.optInt("episode_number", j + 1)
-                    val epName = eObj.optString("name").ifEmpty { "Epizoda $epNum" }
-                    val epOverview = eObj.optString("overview", "")
-                    val stillPath = eObj.optString("still_path", "").takeIf { it.startsWith("/") }
-                    eps.add(
-                        EpisodeInfo(
-                            seasonNumber = season.seasonNumber,
-                            episodeNumber = epNum,
-                            title = epName,
-                            overview = epOverview,
-                            stillUrl = stillPath?.let { "$TMDB_IMG_POSTER$it" }
-                        )
-                    )
-                }
-            }
+        // Fetch only the first season eagerly so detail opens immediately;
+        // remaining seasons (including 9+) are loaded lazily on demand via loadSeasonEpisodes().
+        val firstSeason = seasons.firstOrNull()
+        if (firstSeason != null) {
+            val eps = fetchTmdbSeasonEpisodes(tmdbId, firstSeason.seasonNumber, apiKey)
             if (eps.isNotEmpty()) {
-                episodesBySeason[season.seasonNumber] = eps
+                episodesBySeason[firstSeason.seasonNumber] = eps
             }
         }
 
@@ -565,8 +1443,62 @@ class CatalogApi(
             item = updatedItem,
             seasons = seasons,
             episodesBySeason = episodesBySeason,
-            cast = cast
+            cast = cast,
+            director = director,
+            collectionName = collectionName,
+            collectionItems = collectionItems,
+            similarItems = similarItems,
+            alternativeTitles = altTitles
         )
+    }
+
+    /**
+     * Lazily fetches episodes for a specific season (supports any season number, including 9+).
+     */
+    suspend fun loadSeasonEpisodes(
+        item: CatalogItem,
+        seasonNumber: Int,
+        tmdbApiKey: String
+    ): List<EpisodeInfo> = withContext(Dispatchers.IO) {
+        val cleanKey = tmdbApiKey.trim()
+        val tmdbId = item.tmdbId ?: return@withContext emptyList()
+        if (cleanKey.isEmpty()) return@withContext emptyList()
+        fetchTmdbSeasonEpisodes(tmdbId, seasonNumber, cleanKey)
+    }
+
+    private fun fetchTmdbSeasonEpisodes(
+        tmdbId: Int,
+        seasonNumber: Int,
+        apiKey: String
+    ): List<EpisodeInfo> {
+        val cacheKey = "${tmdbId}_s$seasonNumber"
+        seasonEpisodesCache[cacheKey]?.let { return it }
+
+        val sJson = getJson("$TMDB_BASE/tv/$tmdbId/season/$seasonNumber?language=cs-CZ&api_key=$apiKey")
+        val epArr = sJson?.optJSONArray("episodes")
+        val eps = mutableListOf<EpisodeInfo>()
+        if (epArr != null) {
+            for (j in 0 until epArr.length()) {
+                val eObj = epArr.optJSONObject(j) ?: continue
+                val epNum = eObj.optInt("episode_number", j + 1)
+                val epName = eObj.optString("name").ifEmpty { "Epizoda $epNum" }
+                val epOverview = eObj.optString("overview", "")
+                val stillPath = eObj.optString("still_path", "").takeIf { it.startsWith("/") }
+                eps.add(
+                    EpisodeInfo(
+                        seasonNumber = seasonNumber,
+                        episodeNumber = epNum,
+                        title = epName,
+                        overview = epOverview,
+                        stillUrl = stillPath?.let { "$TMDB_IMG_POSTER$it" }
+                    )
+                )
+            }
+        }
+        if (eps.isNotEmpty()) {
+            seasonEpisodesCache[cacheKey] = eps
+        }
+        return eps
     }
 
     // -------------------------------------------------------------------------
@@ -593,7 +1525,7 @@ class CatalogApi(
             fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Comedy.json", MediaType.MOVIE, limit = 20)
         }
         val popularMoviesDef = async {
-            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/year/year=2024.json", MediaType.MOVIE, limit = 20)
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/year/year=${currentYear()}.json", MediaType.MOVIE, limit = 20)
         }
 
         val topMovies = topMoviesDef.await()
@@ -605,7 +1537,9 @@ class CatalogApi(
         val recentMovies = popularMoviesDef.await()
 
         buildList {
-            add(christmasMoviesSection())
+            if (isChristmasSeason()) {
+                add(christmasMoviesSection())
+            }
             add(czechAndSlovakHitsSection())
             if (topMovies.isNotEmpty()) {
                 add(CatalogSection("top_movies", "Trendy a nejoblíbenější filmy", topMovies))
@@ -629,6 +1563,98 @@ class CatalogApi(
                 add(CatalogSection("recent_movies", "Filmové novinky", recentMovies))
             }
             add(czechAndSlovakSeriesSection())
+        }
+    }
+
+    private suspend fun loadCinemetaMoviesSections(): List<CatalogSection> = coroutineScope {
+        val topMoviesDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top.json", MediaType.MOVIE, limit = 25)
+        }
+        val recentMoviesDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/year/year=${currentYear()}.json", MediaType.MOVIE, limit = 20)
+        }
+        val sciFiDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Sci-Fi.json", MediaType.MOVIE, limit = 20)
+        }
+        val thrillerDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Thriller.json", MediaType.MOVIE, limit = 20)
+        }
+        val crimeDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Crime.json", MediaType.MOVIE, limit = 20)
+        }
+        val comedyDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Comedy.json", MediaType.MOVIE, limit = 20)
+        }
+        val dramaDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Drama.json", MediaType.MOVIE, limit = 20)
+        }
+        val docDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/movie/top/genre=Documentary.json", MediaType.MOVIE, limit = 20)
+        }
+
+        val topMovies = topMoviesDef.await()
+        val recentMovies = recentMoviesDef.await()
+        val sciFi = sciFiDef.await()
+        val thriller = thrillerDef.await()
+        val crime = crimeDef.await()
+        val comedy = comedyDef.await()
+        val drama = dramaDef.await()
+        val docs = docDef.await()
+
+        buildList {
+            if (isChristmasSeason()) add(christmasMoviesSection())
+            add(czechAndSlovakHitsSection())
+            if (topMovies.isNotEmpty()) add(CatalogSection("trending_movies", "Trendy a nejoblíbenější filmy", topMovies))
+            if (recentMovies.isNotEmpty()) add(CatalogSection("vod_releases", "Filmové novinky", recentMovies))
+            if (sciFi.isNotEmpty()) add(CatalogSection("scifi_action", "Akční a Sci-Fi trháky", sciFi))
+            if (thriller.isNotEmpty()) add(CatalogSection("thriller_movies", "Thriller a napětí", thriller))
+            if (crime.isNotEmpty()) add(CatalogSection("crime_movies", "Krimi a detektivky", crime))
+            if (comedy.isNotEmpty()) add(CatalogSection("comedy_movies", "Komedie", comedy))
+            if (drama.isNotEmpty()) add(CatalogSection("drama_movies", "Drama", drama))
+            if (docs.isNotEmpty()) add(CatalogSection("documentary_movies", "Dokumenty", docs))
+        }
+    }
+
+    private suspend fun loadCinemetaSeriesSections(): List<CatalogSection> = coroutineScope {
+        val topSeriesDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top.json", MediaType.SERIES, limit = 25)
+        }
+        val crimeDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Crime.json", MediaType.SERIES, limit = 20)
+        }
+        val sciFiDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Sci-Fi.json", MediaType.SERIES, limit = 20)
+        }
+        val dramaDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Drama.json", MediaType.SERIES, limit = 20)
+        }
+        val comedyDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Comedy.json", MediaType.SERIES, limit = 20)
+        }
+        val actionDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Action.json", MediaType.SERIES, limit = 20)
+        }
+        val docDef = async {
+            fetchCinemetaCatalog("$CINEMETA_BASE/catalog/series/top/genre=Documentary.json", MediaType.SERIES, limit = 20)
+        }
+
+        val topSeries = topSeriesDef.await()
+        val crime = crimeDef.await()
+        val sciFi = sciFiDef.await()
+        val drama = dramaDef.await()
+        val comedy = comedyDef.await()
+        val action = actionDef.await()
+        val docs = docDef.await()
+
+        buildList {
+            if (topSeries.isNotEmpty()) add(CatalogSection("trending_series", "Populární seriály", topSeries))
+            add(czechAndSlovakSeriesSection())
+            if (crime.isNotEmpty()) add(CatalogSection("crime_series", "Krimi a detektivní seriály", crime))
+            if (sciFi.isNotEmpty()) add(CatalogSection("scifi_fantasy_series", "Sci-Fi a Fantasy seriály", sciFi))
+            if (drama.isNotEmpty()) add(CatalogSection("drama_series", "Dramatické seriály", drama))
+            if (comedy.isNotEmpty()) add(CatalogSection("comedy_series", "Komediální seriály", comedy))
+            if (action.isNotEmpty()) add(CatalogSection("action_series", "Akční a dobrodružné", action))
+            if (docs.isNotEmpty()) add(CatalogSection("doc_series", "Dokumentární seriály", docs))
         }
     }
 
@@ -836,16 +1862,15 @@ class CatalogApi(
         )
 
         val clusters = linkedMapOf<ClusterKey, ClusterAccumulator>()
-        val videoExtensions = setOf("mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "m4v")
         val queryTokens = normalizeForComparison(query).split(" ").filter { it.isNotEmpty() }
         val distinctiveQueryTokens = queryTokens.filter {
-            it.length >= 2 && it !in setOf("man", "men", "the", "and", "film", "movie", "serial", "series")
+            it.length >= 2 && it !in QUERY_STOPWORDS
         }.ifEmpty { queryTokens }
 
         for (file in files) {
             if (file.passwordProtected || file.sizeBytes < 80L * 1024 * 1024) continue
             val ext = file.name.substringAfterLast('.', "").lowercase()
-            if (ext !in videoExtensions) continue
+            if (ext !in VIDEO_EXTENSIONS) continue
 
             val extracted = extractCleanTitleAndYearFromFilename(file.name) ?: continue
             val norm = normalizeForComparison(extracted.first)
@@ -896,22 +1921,21 @@ class CatalogApi(
 
     private fun extractCleanTitleAndYearFromFilename(filename: String): Triple<String, Int?, Boolean>? {
         val withoutExt = filename.substringBeforeLast('.')
-        val isSeries = Regex("(?i)\\b(S\\d{1,2}E\\d{1,2}|\\d{1,2}x\\d{1,2})\\b").containsMatchIn(withoutExt)
+        val isSeries = SERIES_EP_REGEX.containsMatchIn(withoutExt)
 
         // Replace dots/underscores with spaces
-        val spaced = withoutExt.replace(Regex("[._]+"), " ")
+        val spaced = withoutExt.replace(DOT_UNDERSCORE_REGEX, " ")
 
         // Find year (1950..2027) or S01E01 cut-off point
-        val cutRegex = Regex("(?i)\\b((19[5-9]\\d|20[0-2]\\d)|S\\d{1,2}E\\d{1,2}|2160p|1080p|720p|480p|4K|UHD|BluRay|WEB-?DL|WEBRip|BDRip|DVDRip|HDRip|HEVC|x264|x265|H264|H265|CZ|SK|EN|CZE|DABING)\\b")
-        val match = cutRegex.find(spaced)
-        val yearMatch = Regex("\\b(19[5-9]\\d|20[0-2]\\d)\\b").find(spaced)
+        val match = FILENAME_CUT_REGEX.find(spaced)
+        val yearMatch = FILENAME_YEAR_REGEX.find(spaced)
         val year = yearMatch?.value?.toIntOrNull()
 
         val rawTitle = if (match != null && match.range.first > 1) {
             spaced.substring(0, match.range.first)
         } else {
             spaced.take(45)
-        }.replace(Regex("[\\[\\]()]"), " ").trim().replace(Regex("\\s+"), " ")
+        }.replace(BRACKETS_REGEX, " ").trim().replace(MULTI_SPACE_REGEX, " ")
 
         if (rawTitle.length < 2) return null
         return Triple(rawTitle, year, isSeries)
@@ -930,12 +1954,38 @@ class CatalogApi(
         val merged = ArrayList<CatalogItem>(primary.size + secondary.size)
         for (item in primary + secondary) {
             val key = item.imdbId?.takeIf { it.isNotBlank() }
+                ?: item.tmdbId?.let { "tmdb_${item.type.name}_$it" }
                 ?: normalizeForComparison(item.title)
             if (seenKeys.add(key) && seenIds.add(item.id)) {
                 merged.add(item)
             }
         }
         return merged
+    }
+
+    private fun catalogDedupKey(item: CatalogItem): String =
+        item.imdbId?.takeIf { it.isNotBlank() }
+            ?: item.tmdbId?.let { "tmdb_${item.type.name}_$it" }
+            ?: "${item.type.name}_${normalizeForComparison(item.title)}"
+
+    private fun deduplicateAcrossSections(sections: List<CatalogSection>): List<CatalogSection> {
+        val seenAcross = LinkedHashSet<String>()
+        return sections.mapIndexed { idx, section ->
+            val uniqueInRow = section.items.distinctBy { it.id }
+            val resultItems = if (idx < 2) {
+                uniqueInRow
+            } else {
+                val filtered = uniqueInRow.filter { catalogDedupKey(it) !in seenAcross }
+                if (filtered.size >= 8) {
+                    filtered
+                } else {
+                    val extras = uniqueInRow.filter { it !in filtered }.take(8 - filtered.size)
+                    filtered + extras
+                }
+            }
+            resultItems.forEach { seenAcross.add(catalogDedupKey(it)) }
+            section.copy(items = resultItems)
+        }.filter { it.items.isNotEmpty() }
     }
 
     private fun christmasMoviesSection(): CatalogSection = CatalogSection(
@@ -1641,7 +2691,6 @@ class CatalogApi(
             "tt2442560" to "Gangy z Birminghamu",
             "tt0455275" to "Útěk z vězení",
             "tt0412142" to "Dr. House",
-            "tt0944947" to "Hra o trůny",
             "tt2356777" to "Temný případ",
             "tt2802850" to "Fargo",
             "tt8111088" to "Mandalorian",
@@ -1691,21 +2740,15 @@ class CatalogApi(
 
     private fun normalizeForComparison(text: String): String {
         val lower = text.lowercase()
-        val map = mapOf(
-            'á' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
-            'í' to 'i', 'ň' to 'n', 'ó' to 'o', 'ř' to 'r', 'š' to 's',
-            'ť' to 't', 'ú' to 'u', 'ů' to 'u', 'ý' to 'y', 'ž' to 'z',
-            'ľ' to 'l', 'ĺ' to 'l', 'ô' to 'o', 'ä' to 'a', 'ŕ' to 'r'
-        )
         val sb = StringBuilder(lower.length)
         for (ch in lower) {
-            val mapped = map[ch] ?: ch
+            val mapped = DIACRITICS_MAP[ch] ?: ch
             if (mapped in 'a'..'z' || mapped in '0'..'9') {
                 sb.append(mapped)
             } else {
                 sb.append(' ')
             }
         }
-        return sb.toString().trim().replace(Regex("\\s+"), " ")
+        return sb.toString().trim().replace(MULTI_SPACE_REGEX, " ")
     }
 }

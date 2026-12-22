@@ -1,7 +1,11 @@
 package cz.webshare.tv.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.focusGroup
@@ -39,11 +45,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,17 +61,22 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import cz.webshare.tv.model.CatalogItem
 import cz.webshare.tv.model.EpisodeInfo
+import cz.webshare.tv.model.MediaAvailability
 import cz.webshare.tv.model.MediaDetails
 import cz.webshare.tv.model.MediaType
 import cz.webshare.tv.model.ParsedStream
 import cz.webshare.tv.model.StreamResolutionResult
+import cz.webshare.tv.model.WatchProgressItem
+import cz.webshare.tv.ui.components.EpisodeListSkeleton
 import cz.webshare.tv.ui.components.TechBadgePill
 import cz.webshare.tv.ui.components.TvButton
 import cz.webshare.tv.ui.components.TvColors
 import cz.webshare.tv.ui.components.TvIconButton
+import cz.webshare.tv.ui.components.TvPosterCard
 import cz.webshare.tv.ui.components.tvBringIntoViewContainer
 import cz.webshare.tv.ui.components.tvBringIntoViewPadding
 import cz.webshare.tv.ui.components.tvTrapHorizontalEdge
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -70,11 +84,14 @@ fun MediaDetailScreen(
     details: MediaDetails,
     selectedSeasonNumber: Int,
     selectedEpisode: EpisodeInfo?,
+    watchHistory: List<WatchProgressItem> = emptyList(),
+    isSeasonLoading: Boolean = false,
     isResolvingStreams: Boolean,
     streamResolution: StreamResolutionResult?,
     streamError: String?,
     showStreamPickerModal: Boolean,
     isInMyList: Boolean,
+    availabilityMap: Map<String, MediaAvailability> = emptyMap(),
     onBack: () -> Unit,
     onPrimaryPlay: () -> Unit,
     onOpenStreamPicker: () -> Unit,
@@ -82,13 +99,28 @@ fun MediaDetailScreen(
     onPlaySpecificStream: (ParsedStream) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onSelectEpisode: (EpisodeInfo, Boolean) -> Unit,
-    onToggleMyList: (CatalogItem) -> Unit
+    onOpenEpisodeStreams: (EpisodeInfo) -> Unit,
+    onToggleMyList: (CatalogItem) -> Unit,
+    onOpenRelatedItem: (CatalogItem) -> Unit = {}
 ) {
     val item = details.item
     val playFocusRequester = remember { FocusRequester() }
+    val detailListState = rememberLazyListState()
+    var wasPickerOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(item.id) {
+        detailListState.scrollToItem(0)
         runCatching { playFocusRequester.requestFocus() }
+    }
+
+    LaunchedEffect(showStreamPickerModal) {
+        if (showStreamPickerModal) {
+            wasPickerOpen = true
+        } else if (wasPickerOpen) {
+            wasPickerOpen = false
+            delay(60L)
+            runCatching { playFocusRequester.requestFocus() }
+        }
     }
 
     Box(
@@ -135,6 +167,7 @@ fun MediaDetailScreen(
         )
 
         LazyColumn(
+            state = detailListState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 46.dp)
@@ -236,15 +269,19 @@ fun MediaDetailScreen(
                     )
                 }
 
-                if (details.cast.isNotEmpty()) {
+                if (!details.director.isNullOrBlank() || details.cast.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
+                    val creditsLine = buildList {
+                        details.director?.takeIf { it.isNotBlank() }?.let { add("Režie: $it") }
+                        if (details.cast.isNotEmpty()) add("Hrají: ${details.cast.take(4).joinToString(", ")}")
+                    }.joinToString("  ·  ")
                     Text(
-                        text = "Hrají: ${details.cast.take(4).joinToString(", ")}",
+                        text = creditsLine,
                         color = TvColors.TextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.width(600.dp)
+                        modifier = Modifier.width(640.dp)
                     )
                 }
 
@@ -376,70 +413,105 @@ fun MediaDetailScreen(
                 }
 
                 val seasonEpisodes = details.episodesBySeason[selectedSeasonNumber].orEmpty()
+                if (isSeasonLoading && seasonEpisodes.isEmpty()) {
+                    item(key = "season_loading") {
+                        EpisodeListSkeleton(count = 4)
+                    }
+                }
                 items(seasonEpisodes, key = { "${it.seasonNumber}_${it.episodeNumber}" }) { ep ->
                     val isCurrentEp = selectedEpisode?.seasonNumber == ep.seasonNumber &&
                         selectedEpisode.episodeNumber == ep.episodeNumber
+                    val epProgress = watchHistory.firstOrNull {
+                        it.mediaId == item.id &&
+                            it.seasonNumber == ep.seasonNumber &&
+                            it.episodeNumber == ep.episodeNumber
+                    }
+                    EpisodeRowCard(
+                        episode = ep,
+                        fallbackBackdropUrl = item.backdropUrl ?: item.posterUrl,
+                        isCurrentEpisode = isCurrentEp,
+                        progressFraction = epProgress?.progressFraction ?: 0f,
+                        onPlay = { onSelectEpisode(ep, true) },
+                        onOpenStreams = { onOpenEpisodeStreams(ep) }
+                    )
+                }
+            }
 
-                    Row(
+            // Movie Collection / Franchise Row
+            if (details.collectionItems.size > 1) {
+                item(key = "detail_collection_row") {
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isCurrentEp) Color(0xFF1F2538) else TvColors.SurfaceDark)
-                            .border(
-                                width = 1.dp,
-                                color = if (isCurrentEp) TvColors.NetflixRed else Color(0xFF252A3D),
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .tvBringIntoViewContainer(topPadding = 16.dp, bottomPadding = 24.dp)
+                            .padding(top = 26.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                TechBadgePill(
-                                    text = ep.code,
-                                    backgroundColor = if (isCurrentEp) TvColors.NetflixRed else Color(0xFF2A3045)
-                                )
-                                Text(
-                                    text = ep.title,
-                                    color = Color.White,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            if (ep.overview.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = ep.overview,
-                                    color = TvColors.TextSecondary,
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                        Text(
+                            text = "Kolekce: ${details.collectionName ?: "Celá série"}",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            itemsIndexed(details.collectionItems, key = { _, col -> "col_${col.id}" }) { idx, colItem ->
+                                TvPosterCard(
+                                    item = colItem,
+                                    availability = availabilityMap[colItem.id],
+                                    modifier = Modifier.tvTrapHorizontalEdge(
+                                        isFirst = idx == 0,
+                                        isLast = idx == details.collectionItems.lastIndex
+                                    ),
+                                    onFocused = {},
+                                    onClick = { clicked ->
+                                        if (clicked.id != item.id) onOpenRelatedItem(clicked)
+                                    },
+                                    bringIntoViewHorizontal = 0.dp
                                 )
                             }
                         }
+                    }
+                }
+            }
 
-                        Spacer(modifier = Modifier.width(16.dp))
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TvButton(
-                                text = "▶ Přehrát díl",
-                                isPrimary = isCurrentEp,
-                                paddingValues = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                onClick = { onSelectEpisode(ep, true) }
-                            )
-                            TvButton(
-                                text = "Zdroje",
-                                paddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                onClick = {
-                                    onSelectEpisode(ep, false)
-                                    onOpenStreamPicker()
-                                }
-                            )
+            // Similar / Recommended Row
+            if (details.similarItems.isNotEmpty()) {
+                item(key = "detail_similar_row") {
+                    Column(
+                        modifier = Modifier
+                            .tvBringIntoViewContainer(topPadding = 16.dp, bottomPadding = 28.dp)
+                            .padding(top = 22.dp)
+                    ) {
+                        Text(
+                            text = if (item.type == MediaType.SERIES) {
+                                "Podobné seriály"
+                            } else {
+                                "Podobné filmy a doporučení"
+                            },
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            itemsIndexed(details.similarItems, key = { _, sim -> "sim_${sim.id}" }) { idx, simItem ->
+                                TvPosterCard(
+                                    item = simItem,
+                                    availability = availabilityMap[simItem.id],
+                                    modifier = Modifier.tvTrapHorizontalEdge(
+                                        isFirst = idx == 0,
+                                        isLast = idx == details.similarItems.lastIndex
+                                    ),
+                                    onFocused = {},
+                                    onClick = { onOpenRelatedItem(it) },
+                                    bringIntoViewHorizontal = 0.dp
+                                )
+                            }
                         }
                     }
                 }
@@ -455,6 +527,148 @@ fun MediaDetailScreen(
                 onDismiss = onCloseStreamPicker
             )
         }
+    }
+}
+
+@Composable
+private fun EpisodeRowCard(
+    episode: EpisodeInfo,
+    fallbackBackdropUrl: String?,
+    isCurrentEpisode: Boolean,
+    progressFraction: Float,
+    onPlay: () -> Unit,
+    onOpenStreams: () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.015f else 1.0f,
+        animationSpec = tween(110),
+        label = "ep_scale"
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .shadow(
+                    elevation = if (isFocused) 10.dp else 0.dp,
+                    shape = RoundedCornerShape(12.dp),
+                    ambientColor = Color.White,
+                    spotColor = Color.White
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    when {
+                        isFocused -> Color(0xFF23283A)
+                        isCurrentEpisode -> Color(0xFF1B1F2E)
+                        else -> TvColors.SurfaceDark
+                    }
+                )
+                .border(
+                    width = if (isFocused) 2.dp else 1.dp,
+                    color = when {
+                        isFocused -> Color.White
+                        isCurrentEpisode -> TvColors.NetflixRed
+                        else -> Color(0xFF252A3D)
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .onFocusChanged { isFocused = it.isFocused }
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = onPlay
+                )
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 16:9 episode still thumbnail
+            Box(
+                modifier = Modifier
+                    .width(144.dp)
+                    .height(82.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        Brush.verticalGradient(listOf(Color(0xFF261A20), Color(0xFF14161D)))
+                    )
+            ) {
+                val thumbUrl = episode.stillUrl ?: fallbackBackdropUrl
+                if (!thumbUrl.isNullOrEmpty()) {
+                    AsyncImage(
+                        model = thumbUrl,
+                        contentDescription = episode.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp)
+                ) {
+                    TechBadgePill(
+                        text = episode.code,
+                        backgroundColor = if (isCurrentEpisode) TvColors.NetflixRed else Color(0xCC0A0A0A)
+                    )
+                }
+                if (progressFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(3.5.dp)
+                            .background(Color(0x66000000))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progressFraction.coerceIn(0.03f, 1f))
+                                .height(3.5.dp)
+                                .background(TvColors.NetflixRed)
+                        )
+                    }
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = episode.title,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (episode.overview.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = episode.overview,
+                        color = TvColors.TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        TvButton(
+            text = "Zdroje",
+            paddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            onClick = onOpenStreams
+        )
     }
 }
 
@@ -488,6 +702,7 @@ fun StreamPickerModal(
                 .clip(RoundedCornerShape(18.dp))
                 .background(TvColors.SurfaceDark)
                 .border(1.5.dp, Color(0xFF2F354D), RoundedCornerShape(18.dp))
+                .focusGroup()
                 .padding(24.dp)
         ) {
             // Header
@@ -547,7 +762,9 @@ fun StreamPickerModal(
                                 subtitle = "Nejlepší: ${grp.bestStream.file.formattedSize} (celkem ${grp.streams.size}×)",
                                 isSelected = isSelected,
                                 isPrimary = false,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { if (it.isFocused) selectedGroupIndex = idx },
                                 onClick = { selectedGroupIndex = idx }
                             )
                         }

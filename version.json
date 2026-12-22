@@ -1,6 +1,6 @@
 {
-  "versionCode": 19,
-  "versionName": "1.3.14",
+  "versionCode": 20,
+  "versionName": "1.4.0",
   "apkUrl": "https://raw.githubusercontent.com/pagerek/mojetelka/main/WebshareTV.apk",
-  "changelog": "Oprava pádu po otevření kategorie a stisku šipky dolů, zachování fokusu v pásu Pokračovat ve sledování po odebrání/označení jako zhlédnuté a zachování sloupce při přechodu mezi pásy"
+  "changelog": "SQLite cache dostupnosti s odznaky kvality a jazyka (4K/HDR/CZ), samostatné záložky Filmy a Seriály, nové řady přímo z Webshare a CZ streamovacích služeb (Netflix, Max, Disney+), filtry a nekonečné načítání kategorií, historie hledání, hledání herců a režisérů, přímé soubory Webshare, kolekce a podobné filmy v detailu."
 }

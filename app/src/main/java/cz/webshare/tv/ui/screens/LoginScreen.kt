@@ -26,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +56,14 @@ fun LoginScreen(
 ) {
     var username by remember { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
+    val usernameFocusRequester = remember { FocusRequester() }
+    val passwordFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(60L)
+        val target = if (initialUsername.isBlank()) usernameFocusRequester else passwordFocusRequester
+        runCatching { target.requestFocus() }
+    }
 
     Box(
         modifier = Modifier
@@ -136,13 +147,16 @@ fun LoginScreen(
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
-                    focusedBorderColor = TvColors.NetflixRed,
+                    focusedBorderColor = Color.White,
                     unfocusedBorderColor = Color(0xFF34394F),
-                    focusedLabelColor = TvColors.NetflixRed,
+                    focusedLabelColor = Color.White,
                     unfocusedLabelColor = TvColors.TextSecondary,
+                    focusedContainerColor = Color(0xFF1D2030),
                     cursorColor = TvColors.NetflixRed
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(usernameFocusRequester)
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -172,13 +186,16 @@ fun LoginScreen(
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
-                    focusedBorderColor = TvColors.NetflixRed,
+                    focusedBorderColor = Color.White,
                     unfocusedBorderColor = Color(0xFF34394F),
-                    focusedLabelColor = TvColors.NetflixRed,
+                    focusedLabelColor = Color.White,
                     unfocusedLabelColor = TvColors.TextSecondary,
+                    focusedContainerColor = Color(0xFF1D2030),
                     cursorColor = TvColors.NetflixRed
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(passwordFocusRequester)
             )
 
             if (!errorMessage.isNullOrEmpty()) {

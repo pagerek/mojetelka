@@ -324,8 +324,10 @@ fun SettingsScreen(
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedTextColor = Color.White,
                                         unfocusedTextColor = Color.White,
-                                        focusedBorderColor = TvColors.NetflixRed,
-                                        unfocusedBorderColor = Color(0xFF34394F)
+                                        focusedBorderColor = Color.White,
+                                        unfocusedBorderColor = Color(0xFF34394F),
+                                        focusedContainerColor = Color(0xFF1D2030),
+                                        cursorColor = TvColors.NetflixRed
                                     ),
                                     modifier = Modifier.fillMaxWidth()
                                 )

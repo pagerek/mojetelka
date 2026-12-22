@@ -17,10 +17,12 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,9 +30,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -52,11 +56,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -69,6 +76,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -82,6 +90,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import cz.webshare.tv.model.AudioLanguage
 import cz.webshare.tv.model.ParsedStream
 import cz.webshare.tv.ui.ActivePlaybackSession
 import cz.webshare.tv.ui.components.TechBadgePill
@@ -100,24 +109,37 @@ data class EmbeddedTrackOption(
     val isSelected: Boolean
 )
 
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     session: ActivePlaybackSession,
+    preferredLanguage: AudioLanguage,
+    subtitleSizeMode: Int,
+    subtitleStyleMode: Int,
+    onSubtitleSizeChange: (Int) -> Unit,
+    onSubtitleStyleChange: (Int) -> Unit,
     onBack: () -> Unit,
     onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onSwitchStream: (ParsedStream, currentPositionMs: Long) -> Unit,
-    onStreamErrorFallback: (currentPositionMs: Long) -> Unit,
+    onStreamErrorFallback: (currentPositionMs: Long, errorMessage: String?) -> Unit,
+    onRetryPlayback: (currentPositionMs: Long) -> Unit,
     onNextEpisode: () -> Unit
 ) {
     val context = LocalContext.current
+    val currentOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
+    val currentOnStreamErrorFallback by rememberUpdatedState(onStreamErrorFallback)
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var hasRenderedFirstFrame by remember(session.directVideoUrl) { mutableStateOf(false) }
     var showBufferingSpinner by remember { mutableStateOf(false) }
     var currentPosMs by remember { mutableLongStateOf(session.startPositionMs) }
+    var bufferedPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var pendingSeekPosMs by remember { mutableStateOf<Long?>(null) }
+    var scrubStreak by remember { mutableIntStateOf(0) }
+    var lastScrubAt by remember { mutableLongStateOf(0L) }
     var showControls by remember { mutableStateOf(true) }
     var lastInteractionTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -129,8 +151,7 @@ fun VideoPlayerScreen(
     var subtitleTracks by remember { mutableStateOf<List<EmbeddedTrackOption>>(emptyList()) }
     var subtitlesDisabled by remember { mutableStateOf(false) }
 
-    var subtitleSizeMode by remember { mutableIntStateOf(1) } // 0 = Malé, 1 = Střední, 2 = Velké
-    var subtitleStyleMode by remember { mutableIntStateOf(0) } // 0 = Bílé s obrysem, 1 = Žluté, 2 = Bílé s pozadím
+    var visibleBannerMessage by remember { mutableStateOf<String?>(null) }
 
     var isTimelineFocused by remember { mutableStateOf(false) }
     var seekFeedbackText by remember { mutableStateOf<String?>(null) }
@@ -141,8 +162,11 @@ fun VideoPlayerScreen(
 
     val rootFocusRequester = remember { FocusRequester() }
     val timelineFocusRequester = remember { FocusRequester() }
+    val errorRetryFocusRequester = remember { FocusRequester() }
+    val upNextPlayFocusRequester = remember { FocusRequester() }
 
-    val anyModalOpen = showAudioTrackModal || showSubtitleTrackModal || showQualityModal
+    val hasError = !session.playbackError.isNullOrBlank()
+    val anyModalOpen = showAudioTrackModal || showSubtitleTrackModal || showQualityModal || hasError
 
     val exoPlayer = remember {
         val loadControl = DefaultLoadControl.Builder()
@@ -154,10 +178,32 @@ fun VideoPlayerScreen(
             )
             .build()
 
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
+                val trackParamsBuilder = trackSelectionParameters.buildUpon()
+                when (preferredLanguage) {
+                    AudioLanguage.CZ_SK -> {
+                        trackParamsBuilder.setPreferredAudioLanguages("cs", "ces", "cze", "sk", "slk", "slo")
+                    }
+                    AudioLanguage.CZ_SUB -> {
+                        trackParamsBuilder
+                            .setPreferredAudioLanguages("en", "eng")
+                            .setPreferredTextLanguages("cs", "ces", "cze", "sk", "slk", "slo")
+                    }
+                    AudioLanguage.EN_ORIG -> {
+                        trackParamsBuilder.setPreferredAudioLanguages("en", "eng")
+                    }
+                }
+                trackSelectionParameters = trackParamsBuilder.build()
                 playWhenReady = true
             }
     }
@@ -199,12 +245,42 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Display stream selection / fallback / resume banner briefly
+    LaunchedEffect(session.bannerMessage, session.directVideoUrl) {
+        val msg = session.bannerMessage
+        if (!msg.isNullOrBlank()) {
+            visibleBannerMessage = msg
+            delay(4_500L)
+            if (visibleBannerMessage == msg) {
+                visibleBannerMessage = null
+            }
+        } else {
+            visibleBannerMessage = null
+        }
+    }
+
+    // Focus the error retry button when an unrecoverable playback error appears
+    LaunchedEffect(hasError) {
+        if (hasError) {
+            delay(50L)
+            runCatching { errorRetryFocusRequester.requestFocus() }
+        }
+    }
+
     // Clear seek feedback badge automatically
     LaunchedEffect(seekFeedbackText) {
         if (seekFeedbackText != null) {
             delay(1200L)
             seekFeedbackText = null
         }
+    }
+
+    // Debounced seek commit so rapid D-Pad taps don't restart network buffering on every press
+    LaunchedEffect(pendingSeekPosMs) {
+        val target = pendingSeekPosMs ?: return@LaunchedEffect
+        delay(280L)
+        exoPlayer.seekTo(target)
+        pendingSeekPosMs = null
     }
 
     // Debounce buffering spinner during seeks so quick scrubs don't flash an indicator
@@ -295,7 +371,10 @@ fun VideoPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                onStreamErrorFallback(exoPlayer.currentPosition.coerceAtLeast(0L))
+                isBuffering = false
+                val msg = error.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Chyba přehrávače (${error.errorCodeName})"
+                currentOnStreamErrorFallback(exoPlayer.currentPosition.coerceAtLeast(0L), msg)
             }
         }
 
@@ -304,7 +383,7 @@ fun VideoPlayerScreen(
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val dur = exoPlayer.duration.coerceAtLeast(0L)
             if (dur > 0L) {
-                onProgressUpdate(pos, dur)
+                currentOnProgressUpdate(pos, dur)
             }
             exoPlayer.removeListener(listener)
             exoPlayer.release()
@@ -316,14 +395,17 @@ fun VideoPlayerScreen(
         var tick = 0
         while (true) {
             delay(1000L)
-            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            if (pendingSeekPosMs == null) {
+                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            }
+            bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
             val dur = exoPlayer.duration
             if (dur > 0L) {
                 durationMs = dur
             }
             tick++
             if (tick % 15 == 0 && durationMs > 0L) {
-                onProgressUpdate(currentPosMs, durationMs)
+                currentOnProgressUpdate(currentPosMs, durationMs)
             }
             val modalOpen = showAudioTrackModal || showSubtitleTrackModal || showQualityModal
             if (showControls && isPlaying && !modalOpen &&
@@ -351,13 +433,23 @@ fun VideoPlayerScreen(
         }
     }
 
-    fun seekRelative(deltaMs: Long) {
+    fun seekRelative(direction: Int) {
         wakeControls(focusTimeline = true)
+        val now = System.currentTimeMillis()
+        scrubStreak = if (now - lastScrubAt < 900L) scrubStreak + 1 else 0
+        lastScrubAt = now
+        val stepMs = when {
+            scrubStreak >= 6 -> 60_000L
+            scrubStreak >= 3 -> 30_000L
+            else -> 15_000L
+        }
+        val deltaMs = direction * stepMs
         val maxDur = if (durationMs > 0L) durationMs else exoPlayer.duration.coerceAtLeast(3_600_000L)
-        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxDur)
-        exoPlayer.seekTo(target)
+        val basePos = pendingSeekPosMs ?: exoPlayer.currentPosition
+        val target = (basePos + deltaMs).coerceIn(0L, maxDur)
+        pendingSeekPosMs = target
         currentPosMs = target
-        seekFeedbackText = if (deltaMs > 0) "+${deltaMs / 1000} s" else "${deltaMs / 1000} s"
+        seekFeedbackText = if (deltaMs > 0) "+${stepMs / 1000} s" else "-${stepMs / 1000} s"
     }
 
     fun togglePlayPause() {
@@ -426,11 +518,11 @@ fun VideoPlayerScreen(
                                 return@onPreviewKeyEvent true
                             }
                             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                seekRelative(-15_000L)
+                                seekRelative(-1)
                                 return@onPreviewKeyEvent true
                             }
                             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                seekRelative(15_000L)
+                                seekRelative(1)
                                 return@onPreviewKeyEvent true
                             }
                         }
@@ -440,11 +532,11 @@ fun VideoPlayerScreen(
                         if (!showControls || isTimelineFocused) {
                             when (keyCode) {
                                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                    seekRelative(-15_000L)
+                                    seekRelative(-1)
                                     true
                                 }
                                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                    seekRelative(15_000L)
+                                    seekRelative(1)
                                     true
                                 }
                                 KeyEvent.KEYCODE_DPAD_CENTER,
@@ -557,7 +649,7 @@ fun VideoPlayerScreen(
 
         // Clean, frameless Buffering Indicator (no boxy dialog during seeks)
         AnimatedVisibility(
-            visible = showBufferingSpinner,
+            visible = showBufferingSpinner && !hasError,
             enter = fadeIn(animationSpec = tween(200)),
             exit = fadeOut(animationSpec = tween(180)),
             modifier = Modifier.fillMaxSize()
@@ -581,6 +673,38 @@ fun VideoPlayerScreen(
                             fontWeight = FontWeight.Medium
                         )
                     }
+                }
+            }
+        }
+
+        // Stream Info / Fallback / Resume Toast Banner
+        AnimatedVisibility(
+            visible = !visibleBannerMessage.isNullOrBlank() && !hasError,
+            enter = fadeIn(animationSpec = tween(220)),
+            exit = fadeOut(animationSpec = tween(320)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 86.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xCC11131C))
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(50))
+                        .padding(horizontal = 20.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = visibleBannerMessage.orEmpty(),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -634,6 +758,13 @@ fun VideoPlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .focusProperties {
+                        if (anyModalOpen) {
+                            enter = { FocusRequester.Cancel }
+                            canFocus = false
+                        }
+                    }
+                    .focusGroup()
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
@@ -803,6 +934,9 @@ fun VideoPlayerScreen(
                     val progressFraction = if (durationMs > 0L) {
                         (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
                     } else 0f
+                    val bufferedFraction = if (durationMs > 0L) {
+                        (bufferedPosMs.toFloat() / durationMs.toFloat()).coerceIn(progressFraction, 1f)
+                    } else 0f
                     val timelineInteraction = remember { MutableInteractionSource() }
                     val timelineScale by animateFloatAsState(
                         targetValue = if (isTimelineFocused) 1.02f else 1.0f,
@@ -842,19 +976,51 @@ fun VideoPlayerScreen(
                             fontWeight = FontWeight.Bold
                         )
 
-                        Box(
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(if (isTimelineFocused) 8.dp else 5.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(Color.White.copy(alpha = if (isTimelineFocused) 0.92f else 0.70f))
+                                .height(16.dp),
+                            contentAlignment = Alignment.CenterStart
                         ) {
+                            val barHeight = if (isTimelineFocused) 7.dp else 5.dp
+                            val thumbSize = 14.dp
+                            val maxThumbOffset = (maxWidth - thumbSize).coerceAtLeast(0.dp)
+
+                            // Track background
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(progressFraction)
-                                    .height(if (isTimelineFocused) 8.dp else 5.dp)
-                                    .background(TvColors.NetflixRed)
-                            )
+                                    .fillMaxWidth()
+                                    .height(barHeight)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color.White.copy(alpha = 0.22f))
+                            ) {
+                                // Buffered segment
+                                if (bufferedFraction > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(bufferedFraction)
+                                            .height(barHeight)
+                                            .background(Color.White.copy(alpha = 0.35f))
+                                    )
+                                }
+                                // Played progress bar
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(progressFraction)
+                                        .height(barHeight)
+                                        .background(TvColors.NetflixRed)
+                                )
+                            }
+
+                            if (isTimelineFocused) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = maxThumbOffset * progressFraction)
+                                        .size(thumbSize)
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                )
+                            }
                         }
 
                         val remainingMs = (durationMs - currentPosMs).coerceAtLeast(0L)
@@ -877,6 +1043,10 @@ fun VideoPlayerScreen(
         if (nextEp != null && !upNextDismissed && !upNextTriggered && !anyModalOpen &&
             (playbackEnded || upNextRemainingSec <= 15)
         ) {
+            LaunchedEffect(nextEp.code) {
+                delay(60L)
+                runCatching { upNextPlayFocusRequester.requestFocus() }
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -907,6 +1077,7 @@ fun VideoPlayerScreen(
                         text = "Přehrát hned",
                         icon = Icons.Default.SkipNext,
                         isPrimary = true,
+                        modifier = Modifier.focusRequester(upNextPlayFocusRequester),
                         paddingValues = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
                         onClick = {
                             upNextTriggered = true
@@ -971,10 +1142,67 @@ fun VideoPlayerScreen(
                         .build()
                     showSubtitleTrackModal = false
                 },
-                onSelectSizeMode = { subtitleSizeMode = it },
-                onSelectStyleMode = { subtitleStyleMode = it },
+                onSelectSizeMode = onSubtitleSizeChange,
+                onSelectStyleMode = onSubtitleStyleChange,
                 onDismiss = { showSubtitleTrackModal = false }
             )
+        }
+
+        // Unrecoverable Playback Error Overlay (prevents blank screen hang)
+        if (hasError && !showQualityModal) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xE005060A)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(520.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(TvColors.SurfaceDark)
+                        .border(1.dp, TvColors.NetflixRed, RoundedCornerShape(14.dp))
+                        .padding(26.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "Přehrávání se nezdařilo",
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        text = session.playbackError.orEmpty(),
+                        color = Color(0xFFFFB4B8),
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TvButton(
+                            text = "Zkusit znovu",
+                            isPrimary = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(errorRetryFocusRequester),
+                            onClick = { onRetryPlayback(currentPosMs) }
+                        )
+                        if (session.resolutionResult != null && session.resolutionResult.groups.isNotEmpty()) {
+                            TvButton(
+                                text = "Jiný zdroj",
+                                modifier = Modifier.weight(1f),
+                                onClick = { showQualityModal = true }
+                            )
+                        }
+                        TvButton(
+                            text = "Zpět",
+                            modifier = Modifier.weight(1f),
+                            onClick = onBack
+                        )
+                    }
+                }
+            }
         }
 
         // Live Webshare Stream Quality & Language Switcher inside Player
@@ -1017,6 +1245,7 @@ private fun AudioSettingsOverlay(
                 .clip(RoundedCornerShape(12.dp))
                 .background(TvColors.SurfaceDark)
                 .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
+                .focusGroup()
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -1101,6 +1330,7 @@ private fun SubtitleSettingsOverlay(
                 .clip(RoundedCornerShape(12.dp))
                 .background(TvColors.SurfaceDark)
                 .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
+                .focusGroup()
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

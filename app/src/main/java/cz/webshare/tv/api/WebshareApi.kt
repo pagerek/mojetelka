@@ -4,9 +4,11 @@ import cz.webshare.tv.model.WebshareFile
 import cz.webshare.tv.model.WebshareUserProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import org.apache.commons.codec.digest.DigestUtils
 import org.apache.commons.codec.digest.Md5Crypt
 import org.xmlpull.v1.XmlPullParser
@@ -21,11 +23,17 @@ class WebshareApi(
 ) {
     companion object {
         private const val BASE_URL = "https://webshare.cz/api"
+        private val FILE_BLOCK_REGEX = Regex("<file>([\\s\\S]*?)</file>")
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        fun defaultHttpClient(cacheDir: File? = null): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .apply {
+                if (cacheDir != null) {
+                    cache(Cache(File(cacheDir, "http_cache"), 25L * 1024L * 1024L))
+                }
+            }
             .build()
     }
 
@@ -278,7 +286,7 @@ class WebshareApi(
             }
         } catch (_: Exception) {
             // Fallback regex parser if malformed characters appear in XML
-            val fileBlocks = Regex("<file>([\\s\\S]*?)</file>").findAll(xml)
+            val fileBlocks = FILE_BLOCK_REGEX.findAll(xml)
             for (block in fileBlocks) {
                 val content = block.groupValues[1]
                 val ident = extractTagValue(content, "ident") ?: continue

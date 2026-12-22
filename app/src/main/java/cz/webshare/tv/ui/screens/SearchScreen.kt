@@ -1,5 +1,6 @@
 package cz.webshare.tv.ui.screens
 
+import android.view.KeyEvent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -20,10 +21,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,12 +52,18 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cz.webshare.tv.model.CatalogItem
+import cz.webshare.tv.model.MediaAvailability
+import cz.webshare.tv.model.MediaType
+import cz.webshare.tv.model.SearchFilter
+import cz.webshare.tv.model.WebshareFile
+import cz.webshare.tv.ui.components.SearchGridSkeleton
 import cz.webshare.tv.ui.components.TechBadgePill
 import cz.webshare.tv.ui.components.TvButton
 import cz.webshare.tv.ui.components.TvColors
@@ -97,13 +106,21 @@ fun SearchScreen(
     query: String,
     isSearching: Boolean,
     results: List<CatalogItem>,
+    suggestedItems: List<CatalogItem> = emptyList(),
+    searchHistory: List<String> = emptyList(),
+    selectedFilter: SearchFilter = SearchFilter.ALL,
+    webshareFiles: List<WebshareFile> = emptyList(),
+    availabilityMap: Map<String, MediaAvailability> = emptyMap(),
+    firstKeyFocusRequester: FocusRequester = remember { FocusRequester() },
     onQueryChange: (String) -> Unit,
     onTriggerSearch: () -> Unit,
+    onSelectFilter: (SearchFilter) -> Unit = {},
+    onClearHistory: () -> Unit = {},
+    onPlayWebshareFile: (WebshareFile) -> Unit = {},
     onFocusItem: (CatalogItem) -> Unit,
     onOpenDetail: (CatalogItem) -> Unit
 ) {
     var showCzechChars by remember { mutableStateOf(false) }
-    val firstKeyFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         delay(50L)
@@ -113,6 +130,38 @@ fun SearchScreen(
     Row(
         modifier = Modifier
             .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                    val keyCode = event.nativeKeyEvent.keyCode
+                    when {
+                        keyCode == KeyEvent.KEYCODE_DEL -> {
+                            if (query.isNotEmpty()) {
+                                onQueryChange(query.dropLast(1))
+                                true
+                            } else false
+                        }
+                        keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                            keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                            keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                            keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                            keyCode == KeyEvent.KEYCODE_ENTER ||
+                            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+                            keyCode == KeyEvent.KEYCODE_BACK ||
+                            keyCode == KeyEvent.KEYCODE_ESCAPE -> false
+                        else -> {
+                            val ch = event.nativeKeyEvent.unicodeChar
+                            if (ch != 0) {
+                                val c = ch.toChar()
+                                if (c.isLetterOrDigit() || c == ' ' || c == '-' || c == ':') {
+                                    onQueryChange(query + c)
+                                    true
+                                } else false
+                            } else false
+                        }
+                    }
+                } else false
+            }
             .padding(horizontal = 24.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(22.dp)
     ) {
@@ -138,7 +187,9 @@ fun SearchScreen(
                 TvKeyboardKey(
                     label = "Mezera",
                     icon = Icons.Default.SpaceBar,
-                    modifier = Modifier.weight(1.35f),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .tvTrapHorizontalEdge(isFirst = true, isLast = false),
                     height = 38.dp,
                     onClick = {
                         if (query.isNotEmpty() && !query.endsWith(" ")) {
@@ -177,13 +228,16 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     rowKeys.forEachIndexed { colIdx, keyChar ->
-                        val keyMod = if (rowIdx == 0 && colIdx == 0) {
+                        val keyMod = (if (rowIdx == 0 && colIdx == 0) {
                             Modifier
                                 .weight(1f)
                                 .focusRequester(firstKeyFocusRequester)
                         } else {
                             Modifier.weight(1f)
-                        }
+                        }).tvTrapHorizontalEdge(
+                            isFirst = colIdx == 0,
+                            isLast = false
+                        )
                         TvKeyboardKey(
                             label = keyChar,
                             modifier = keyMod,
@@ -208,10 +262,12 @@ fun SearchScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        rowKeys.forEach { keyChar ->
+                        rowKeys.forEachIndexed { colIdx, keyChar ->
                             TvKeyboardKey(
                                 label = keyChar,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .tvTrapHorizontalEdge(isFirst = colIdx == 0, isLast = false),
                                 height = 34.dp,
                                 isAccent = true,
                                 onClick = {
@@ -238,7 +294,9 @@ fun SearchScreen(
                 TvKeyboardKey(
                     label = if (showCzechChars) "Skrýt háčky" else "Háčky / Čárky",
                     isAccent = showCzechChars,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .tvTrapHorizontalEdge(isFirst = true, isLast = false),
                     height = 38.dp,
                     onClick = { showCzechChars = !showCzechChars }
                 )
@@ -291,7 +349,7 @@ fun SearchScreen(
                     Spacer(modifier = Modifier.width(12.dp))
                     if (query.isEmpty()) {
                         Text(
-                            text = "Hledat film nebo seriál...",
+                            text = "Hledat film, seriál nebo herce...",
                             color = TvColors.TextSecondary,
                             fontSize = 15.sp,
                             maxLines = 1,
@@ -326,6 +384,41 @@ fun SearchScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // Recent Search History Row (persisted in SQLite)
+            if (searchHistory.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Historie:",
+                        color = TvColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(searchHistory) { _, hist ->
+                            TvButton(
+                                text = hist,
+                                isSelected = query.equals(hist, ignoreCase = true),
+                                paddingValues = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+                                onClick = { onQueryChange(hist) }
+                            )
+                        }
+                    }
+                    TvButton(
+                        text = "Smazat",
+                        paddingValues = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                        onClick = onClearHistory
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+
             // Quick Search Suggestion Pills
             Row(
                 verticalAlignment = Alignment.CenterVertically
@@ -356,46 +449,94 @@ fun SearchScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // Results Grid
+            val hasQuery = query.trim().length >= 2
+            val filteredResults = remember(results, selectedFilter) {
+                when (selectedFilter) {
+                    SearchFilter.ALL -> results
+                    SearchFilter.MOVIES -> results.filter { it.type == MediaType.MOVIE }
+                    SearchFilter.SERIES -> results.filter { it.type == MediaType.SERIES }
+                    SearchFilter.WEBSHARE_FILES -> emptyList()
+                }
+            }
+
+            if (hasQuery && (results.isNotEmpty() || webshareFiles.isNotEmpty())) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(bottom = 10.dp)
+                ) {
+                    SearchFilter.entries.forEach { filter ->
+                        val label = if (filter == SearchFilter.WEBSHARE_FILES && webshareFiles.isNotEmpty()) {
+                            "${filter.labelCz} (${webshareFiles.size})"
+                        } else {
+                            filter.labelCz
+                        }
+                        TvButton(
+                            text = label,
+                            isSelected = selectedFilter == filter,
+                            paddingValues = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            onClick = { onSelectFilter(filter) }
+                        )
+                    }
+                }
+            }
+
+            // Results Grid / Direct Webshare Files List
             when {
-                isSearching && results.isEmpty() -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(
-                                color = TvColors.NetflixRed,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
+                isSearching && results.isEmpty() && webshareFiles.isEmpty() -> {
+                    SearchGridSkeleton(count = 10)
+                }
+
+                hasQuery && selectedFilter == SearchFilter.WEBSHARE_FILES -> {
+                    if (webshareFiles.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Text(
-                                text = "Vyhledávám filmy a seriály pro '$query'...",
-                                color = Color.White,
-                                fontSize = 16.sp
+                                text = "Žádné přímé video soubory na Webshare pro '$query'.",
+                                color = TvColors.TextSecondary,
+                                fontSize = 15.sp
                             )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 40.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(webshareFiles, key = { it.ident }) { file ->
+                                val votes = if (file.posVotes > 0) " • 👍 +${file.posVotes}" else ""
+                                val sizeText = file.formattedSize.ifEmpty { "—" }
+                                TvButton(
+                                    text = "$sizeText$votes • ${file.name.substringAfterLast('.', "").uppercase()}",
+                                    subtitle = file.name,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { onPlayWebshareFile(file) }
+                                )
+                            }
                         }
                     }
                 }
 
-                query.trim().length >= 2 && !isSearching && results.isEmpty() -> {
+                hasQuery && !isSearching && results.isEmpty() && webshareFiles.isEmpty() -> {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Pro dotaz '$query' nebyl nalezen žádný film ani seriál.",
+                            text = "Pro dotaz '$query' nebyl nalezen žádný film, seriál ani herec.",
                             color = TvColors.TextSecondary,
                             fontSize = 15.sp
                         )
                     }
                 }
 
-                results.isNotEmpty() -> {
+                hasQuery && filteredResults.isNotEmpty() -> {
                     Text(
-                        text = "Výsledky (${results.size})",
+                        text = "Výsledky (${filteredResults.size})",
                         color = TvColors.TextSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -409,9 +550,53 @@ fun SearchScreen(
                         contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 40.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(results, key = { it.id }) { item ->
+                        items(filteredResults, key = { it.id }) { item ->
                             TvPosterCard(
                                 item = item,
+                                availability = availabilityMap[item.id],
+                                onFocused = onFocusItem,
+                                onClick = onOpenDetail,
+                                bringIntoViewTop = 16.dp,
+                                bringIntoViewBottom = 32.dp,
+                                bringIntoViewHorizontal = 0.dp
+                            )
+                        }
+                    }
+                }
+
+                hasQuery && results.isNotEmpty() && filteredResults.isEmpty() -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Pro filtr '${selectedFilter.labelCz}' nebyly nalezeny žádné položky.",
+                            color = TvColors.TextSecondary,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+
+                suggestedItems.isNotEmpty() -> {
+                    Text(
+                        text = "Oblíbené a trendy",
+                        color = TvColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 136.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 40.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(suggestedItems, key = { "sug_${it.id}" }) { item ->
+                            TvPosterCard(
+                                item = item,
+                                availability = availabilityMap[item.id],
                                 onFocused = onFocusItem,
                                 onClick = onOpenDetail,
                                 bringIntoViewTop = 16.dp,

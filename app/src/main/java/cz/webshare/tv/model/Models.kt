@@ -7,6 +7,31 @@ enum class MediaType(val labelCz: String) {
     SERIES("Seriál")
 }
 
+enum class CategoryFilter(val labelCz: String) {
+    ALL("Vše"),
+    UHD_4K("Jen 4K"),
+    CZ_DUB("CZ dabing")
+}
+
+enum class CategorySort(val labelCz: String) {
+    DEFAULT("Výchozí"),
+    RATING("Hodnocení"),
+    NEWEST("Nejnovější")
+}
+
+enum class SearchFilter(val labelCz: String) {
+    ALL("Vše"),
+    MOVIES("Filmy"),
+    SERIES("Seriály"),
+    WEBSHARE_FILES("Soubory Webshare")
+}
+
+@Immutable
+data class WebshareDiscoveryOutcome(
+    val sections: List<CatalogSection>,
+    val availabilityEntries: List<MediaAvailability>
+)
+
 enum class VideoQuality(
     val badge: String,
     val labelCz: String,
@@ -64,7 +89,9 @@ data class UserPreferences(
     val preferredQuality: VideoQuality = VideoQuality.FHD_1080P,
     val preferredLanguage: AudioLanguage = AudioLanguage.CZ_SK,
     val launchMode: LaunchMode = LaunchMode.AUTO_PREFERRED_WITH_FALLBACK,
-    val tmdbApiKey: String = DEFAULT_TMDB_API_KEY
+    val tmdbApiKey: String = DEFAULT_TMDB_API_KEY,
+    val subtitleSizeMode: Int = 1,
+    val subtitleStyleMode: Int = 0
 )
 
 @Immutable
@@ -122,7 +149,11 @@ data class MediaDetails(
     val seasons: List<SeasonInfo> = emptyList(),
     val episodesBySeason: Map<Int, List<EpisodeInfo>> = emptyMap(),
     val cast: List<String> = emptyList(),
-    val director: String? = null
+    val director: String? = null,
+    val collectionName: String? = null,
+    val collectionItems: List<CatalogItem> = emptyList(),
+    val similarItems: List<CatalogItem> = emptyList(),
+    val alternativeTitles: List<String> = emptyList()
 )
 
 @Immutable
@@ -193,6 +224,100 @@ data class StreamGroup(
         } else {
             "${streams.first().file.formattedSize} (${streams.size}×)"
         }
+}
+
+@Immutable
+data class MediaAvailability(
+    val mediaId: String,
+    val available: Boolean,
+    val bestQuality: VideoQuality? = null,
+    val hasCzDub: Boolean = false,
+    val hasCzSub: Boolean = false,
+    val hasEnOrig: Boolean = false,
+    val hasHdr: Boolean = false,
+    val hasDolbyVision: Boolean = false,
+    val hasSurround51: Boolean = false,
+    val streamCount: Int = 0,
+    val bestIdent: String? = null,
+    val bestSizeBytes: Long = 0L,
+    val checkedAt: Long = System.currentTimeMillis()
+) {
+    val isEnriched: Boolean
+        get() = !available || bestQuality != null || streamCount > 0
+
+    val shortBadge: String?
+        get() {
+            if (!available || !isEnriched) return null
+            val qualPart = when (bestQuality) {
+                VideoQuality.UHD_4K -> when {
+                    hasDolbyVision -> "4K DV"
+                    hasHdr -> "4K HDR"
+                    else -> "4K"
+                }
+                VideoQuality.FHD_1080P -> "1080p"
+                VideoQuality.HD_720P -> "720p"
+                VideoQuality.SD -> "SD"
+                null -> null
+            }
+            val langPart = when {
+                hasCzDub -> "CZ"
+                hasCzSub -> "CZ TIT"
+                hasEnOrig -> "EN"
+                else -> null
+            }
+            return listOfNotNull(qualPart, langPart).takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        }
+
+    val heroBadges: List<String>
+        get() {
+            if (!available || !isEnriched) return emptyList()
+            return buildList {
+                when (bestQuality) {
+                    VideoQuality.UHD_4K -> add("4K UHD")
+                    VideoQuality.FHD_1080P -> add("Full HD")
+                    VideoQuality.HD_720P -> add("720p")
+                    VideoQuality.SD -> add("SD")
+                    null -> {}
+                }
+                if (hasDolbyVision) add("Dolby Vision")
+                else if (hasHdr) add("HDR")
+                if (hasSurround51) add("5.1")
+                when {
+                    hasCzDub -> add("CZ DAB")
+                    hasCzSub -> add("CZ TIT")
+                    hasEnOrig -> add("EN")
+                }
+            }
+        }
+
+    fun matchesLanguage(lang: AudioLanguage): Boolean = when (lang) {
+        AudioLanguage.CZ_SK -> hasCzDub
+        AudioLanguage.CZ_SUB -> hasCzSub
+        AudioLanguage.EN_ORIG -> hasEnOrig
+    }
+
+    fun preferenceRank(prefs: UserPreferences): Int {
+        if (!available) return -1
+        var rank = 0
+        if (matchesLanguage(prefs.preferredLanguage)) {
+            rank += 100
+        } else {
+            val fallbackLangs = AudioLanguage.fallbackOrderFor(prefs.preferredLanguage)
+            val fallbackIdx = fallbackLangs.indexOfFirst { matchesLanguage(it) }
+            if (fallbackIdx >= 0) {
+                rank += (fallbackLangs.size - fallbackIdx) * 20
+            }
+        }
+        val bestRank = bestQuality?.rank ?: 0
+        if (bestRank >= prefs.preferredQuality.rank) {
+            rank += 30
+        } else if (bestRank > 0) {
+            rank += bestRank * 5
+        }
+        if (hasDolbyVision) rank += 4
+        else if (hasHdr) rank += 2
+        return rank
+    }
 }
 
 @Immutable

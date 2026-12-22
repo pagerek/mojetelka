@@ -26,6 +26,10 @@ class PreferencesStore(context: Context) {
         private const val KEY_TMDB_API_KEY = "tmdb_api_key"
         private const val KEY_WATCH_HISTORY = "watch_history_json"
         private const val KEY_MY_LIST = "my_list_json"
+        private const val KEY_SUBTITLE_SIZE = "subtitle_size_mode"
+        private const val KEY_SUBTITLE_STYLE = "subtitle_style_mode"
+        private const val KEY_AVAILABILITY_CACHE = "availability_cache_json"
+        private const val AVAILABILITY_TTL_MS = 48L * 60L * 60L * 1000L // 48 hours
     }
 
     fun getWebshareToken(): String? = prefs.getString(KEY_WST_TOKEN, null)?.takeIf { it.isNotEmpty() }
@@ -61,7 +65,9 @@ class PreferencesStore(context: Context) {
             preferredQuality = quality,
             preferredLanguage = language,
             launchMode = mode,
-            tmdbApiKey = tmdbKey
+            tmdbApiKey = tmdbKey,
+            subtitleSizeMode = prefs.getInt(KEY_SUBTITLE_SIZE, 1).coerceIn(0, 2),
+            subtitleStyleMode = prefs.getInt(KEY_SUBTITLE_STYLE, 0).coerceIn(0, 2)
         )
     }
 
@@ -71,7 +77,54 @@ class PreferencesStore(context: Context) {
             .putString(KEY_PREF_LANGUAGE, userPrefs.preferredLanguage.name)
             .putString(KEY_LAUNCH_MODE, userPrefs.launchMode.name)
             .putString(KEY_TMDB_API_KEY, userPrefs.tmdbApiKey.trim())
+            .putInt(KEY_SUBTITLE_SIZE, userPrefs.subtitleSizeMode.coerceIn(0, 2))
+            .putInt(KEY_SUBTITLE_STYLE, userPrefs.subtitleStyleMode.coerceIn(0, 2))
             .apply()
+    }
+
+    fun getAvailabilityCache(): Map<String, Boolean> {
+        val raw = prefs.getString(KEY_AVAILABILITY_CACHE, null) ?: return emptyMap()
+        val now = System.currentTimeMillis()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<String, Boolean>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                val entry = obj.optJSONObject(id) ?: continue
+                val ts = entry.optLong("t", 0L)
+                if (now - ts <= AVAILABILITY_TTL_MS) {
+                    result[id] = entry.optBoolean("ok", true)
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveAvailabilityCache(entries: Map<String, Boolean>) {
+        val now = System.currentTimeMillis()
+        val existingObj = runCatching {
+            val raw = prefs.getString(KEY_AVAILABILITY_CACHE, null)
+            if (raw != null) JSONObject(raw) else JSONObject()
+        }.getOrDefault(JSONObject())
+
+        val pruned = JSONObject()
+        val existingKeys = existingObj.keys()
+        while (existingKeys.hasNext()) {
+            val id = existingKeys.next()
+            val entry = existingObj.optJSONObject(id) ?: continue
+            if (now - entry.optLong("t", 0L) <= AVAILABILITY_TTL_MS) {
+                pruned.put(id, entry)
+            }
+        }
+        for ((id, ok) in entries) {
+            pruned.put(id, JSONObject().put("ok", ok).put("t", now))
+        }
+        prefs.edit().putString(KEY_AVAILABILITY_CACHE, pruned.toString()).apply()
+    }
+
+    fun clearAvailabilityCache() {
+        prefs.edit().remove(KEY_AVAILABILITY_CACHE).apply()
     }
 
     fun getWatchHistory(): List<WatchProgressItem> {
@@ -108,20 +161,21 @@ class PreferencesStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveWatchProgress(item: WatchProgressItem) {
+    fun saveWatchProgress(item: WatchProgressItem): List<WatchProgressItem> {
         val existing = getWatchHistory().toMutableList()
         existing.removeAll {
             it.mediaId == item.mediaId &&
                 it.seasonNumber == item.seasonNumber &&
                 it.episodeNumber == item.episodeNumber
         }
-        // Only keep in Continue Watching if watched at least 10s and not >96% finished
+        // Only keep in Continue Watching if watched at least 5s and not >96% finished
         val isCompleted = item.durationMs > 0 && (item.positionMs.toDouble() / item.durationMs.toDouble()) > 0.96
         if (!isCompleted && item.positionMs >= 5_000L) {
             existing.add(0, item)
         }
         val trimmed = existing.take(25)
         writeWatchHistory(trimmed)
+        return trimmed
     }
 
     fun removeWatchHistoryItem(item: WatchProgressItem): List<WatchProgressItem> {

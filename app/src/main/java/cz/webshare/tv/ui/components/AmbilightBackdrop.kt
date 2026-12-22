@@ -20,11 +20,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import coil.ImageLoader
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import android.graphics.Color as AndroidColor
 
 data class AmbilightPalette(
@@ -62,7 +63,7 @@ fun KidsAmbilightContainer(
         }
         val extracted = withContext(Dispatchers.IO) {
             runCatching {
-                val loader = ImageLoader(context)
+                val loader = context.imageLoader
                 val request = ImageRequest.Builder(context)
                     .data(imageUrl)
                     .size(48, 48)
@@ -185,5 +186,84 @@ private fun sampleRegionColor(
     AndroidColor.RGBToHSV(r, g, b, hsv)
     hsv[1] = (hsv[1] * 1.35f).coerceIn(0.45f, 0.95f)
     hsv[2] = hsv[2].coerceIn(0.42f, 0.85f)
+    return Color(AndroidColor.HSVToColor(hsv))
+}
+
+private val dominantTintCache = ConcurrentHashMap<String, Color>()
+
+/**
+ * Extracts a subtle dark-cinema dominant tint color from the given image URL with in-memory caching.
+ * Smoothly animates color transitions across focus changes.
+ */
+@Composable
+fun rememberDominantTintColor(
+    imageUrl: String?,
+    fallbackColor: Color
+): Color {
+    val context = LocalContext.current
+    var targetColor by remember(fallbackColor) { mutableStateOf(fallbackColor) }
+
+    LaunchedEffect(imageUrl, fallbackColor) {
+        if (imageUrl.isNullOrBlank()) {
+            targetColor = fallbackColor
+            return@LaunchedEffect
+        }
+        dominantTintCache[imageUrl]?.let { cached ->
+            targetColor = cached
+            return@LaunchedEffect
+        }
+        val extracted = withContext(Dispatchers.IO) {
+            runCatching {
+                val request = ImageRequest.Builder(context)
+                    .data(imageUrl)
+                    .size(32, 32)
+                    .allowHardware(false)
+                    .build()
+                val result = context.imageLoader.execute(request) as? SuccessResult ?: return@runCatching null
+                val bitmap = (result.drawable as? BitmapDrawable)?.bitmap ?: return@runCatching null
+                sampleDominantCinemaTint(bitmap)
+            }.getOrNull()
+        }
+        if (extracted != null) {
+            dominantTintCache[imageUrl] = extracted
+            targetColor = extracted
+        } else {
+            targetColor = fallbackColor
+        }
+    }
+
+    val animatedTint by animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = tween(durationMillis = 650),
+        label = "ambient_tint"
+    )
+    return animatedTint
+}
+
+private fun sampleDominantCinemaTint(bitmap: Bitmap): Color {
+    var rSum = 0L
+    var gSum = 0L
+    var bSum = 0L
+    var count = 0L
+    for (y in 0 until bitmap.height step 2) {
+        for (x in 0 until bitmap.width step 2) {
+            val pixel = bitmap.getPixel(x, y)
+            rSum += AndroidColor.red(pixel)
+            gSum += AndroidColor.green(pixel)
+            bSum += AndroidColor.blue(pixel)
+            count++
+        }
+    }
+    if (count == 0L) return Color(0xFF280B10)
+
+    val hsv = FloatArray(3)
+    AndroidColor.RGBToHSV(
+        (rSum / count).toInt(),
+        (gSum / count).toInt(),
+        (bSum / count).toInt(),
+        hsv
+    )
+    hsv[1] = hsv[1].coerceIn(0.35f, 0.72f)
+    hsv[2] = hsv[2].coerceIn(0.18f, 0.34f)
     return Color(AndroidColor.HSVToColor(hsv))
 }

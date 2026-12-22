@@ -4,6 +4,7 @@ import cz.webshare.tv.api.WebshareApi
 import cz.webshare.tv.model.AudioLanguage
 import cz.webshare.tv.model.CatalogItem
 import cz.webshare.tv.model.EpisodeInfo
+import cz.webshare.tv.model.MediaAvailability
 import cz.webshare.tv.model.MediaType
 import cz.webshare.tv.model.ParsedStream
 import cz.webshare.tv.model.StreamGroup
@@ -45,6 +46,40 @@ class StreamResolver(
             "viii" to "8",
             "ix" to "9"
         )
+        private val DIACRITICS_MAP = mapOf(
+            'á' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
+            'í' to 'i', 'ň' to 'n', 'ó' to 'o', 'ř' to 'r', 'š' to 's',
+            'ť' to 't', 'ú' to 'u', 'ů' to 'u', 'ý' to 'y', 'ž' to 'z',
+            'ľ' to 'l', 'ĺ' to 'l', 'ô' to 'o', 'ä' to 'a', 'ŕ' to 'r'
+        )
+        private val ANY_EPISODE_CAPTURE_REGEX = Regex("(?i)\\bS(\\d{1,2})[._ -]?E(\\d{1,3})\\b|\\b(\\d{1,2})x(\\d{2})\\b")
+        private val ANY_EPISODE_MARKER_REGEX = Regex("(?i)\\b(S\\d{1,2}[._ -]?E\\d{1,2}|\\d{1,2}x\\d{2})\\b")
+        private val HYPHEN_JOIN_REGEX = Regex("(?<=\\p{L})-(?=\\p{L})")
+        private val YEAR_REGEX = Regex("\\b(19[5-9]\\d|20[0-3]\\d)\\b")
+        private val DOLBY_VISION_REGEX = Regex("(?i)\\b(dovi|dolby[._ -]?vision|dv)\\b")
+        private val HDR_REGEX = Regex("(?i)\\b(hdr|hdr10|hdr10plus)\\b")
+        private val HEVC_REGEX = Regex("(?i)\\b(hevc|x265|h265|h\\.265)\\b")
+        private val SURROUND_REGEX = Regex("(?i)\\b(5\\.1|7\\.1|dts|atmos|truehd|eac3|dd5|ac3)\\b")
+        private val DOT_UNDERSCORE_REGEX = Regex("[._]+")
+        private val TITLE_CUT_REGEX = Regex(
+            "(?i)\\b((19[5-9]\\d|20[0-3]\\d)|S\\d{1,2}E\\d{1,2}|\\d{1,2}x\\d{2}|2160p|1080p|1080i|720p|480p|576p|4K|UHD|BluRay|Blu-Ray|BDRip|BRRip|REMUX|WEB-?DL|WEBRip|DVDRip|HDRip|TVRip|HEVC|x264|x265|H264|H265|AVC|CZ|CZE|SK|EN|ENG|DABING|CZDAB|TITULKY|CZSUB)\\b"
+        )
+        private val QUALITY_4K_REGEX = Regex("(?i)\\b(2160p|4k|uhd|3840x2160)\\b")
+        private val QUALITY_1080_REGEX = Regex("(?i)\\b(1080p|1080i|fhd|fullhd|1920x1080|bluray|bdrip|remux)\\b")
+        private val QUALITY_EXACT_1080P_REGEX = Regex("(?i)\\b1080p\\b")
+        private val QUALITY_720_REGEX = Regex("(?i)\\b(720p|1280x720|hdrip)\\b")
+        private val QUALITY_SD_REGEX = Regex("(?i)\\b(480p|576p|dvdrip|tvrip|xvid|divx)\\b")
+        private val CZ_DUB_REGEX = Regex(
+            "(?i)(?:\\b(cz|cze|ces|cesky|česky|sk|svk|slovensky|dabing|dab|czdab|skdab|dual)\\b|cz[._+-]en|en[._+-]cz)"
+        )
+        private val MULTI_AUDIO_REGEX = Regex(
+            "(?i)\\b(multi|multilang|cz[._+-]sk|sk[._+-]cz|dual[._ -]?audio)\\b"
+        )
+        private val CZ_SUB_REGEX = Regex("(?i)\\b(czsub|cztit|titulky|cz[._ -]?sub|sub[._ -]?cz)\\b")
+        private val EXPLICIT_EN_SUB_REGEX = Regex("(?i)\\b(eng?|english)[._ -]+(sub|tit|czsub|cztit|titulky)\\b")
+        private val EXPLICIT_DUB_REGEX = Regex("(?i)\\b(dabing|czdab)\\b")
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private val SEQUEL_NUMBERS = setOf("2", "3", "4", "5")
     }
 
     /**
@@ -56,7 +91,8 @@ class StreamResolver(
         item: CatalogItem,
         episode: EpisodeInfo? = null,
         token: String,
-        preferences: UserPreferences
+        preferences: UserPreferences,
+        alternativeTitles: List<String> = emptyList()
     ): StreamResolutionResult = coroutineScope {
         val queries = buildSearchQueries(item, episode)
 
@@ -86,7 +122,8 @@ class StreamResolver(
                 item = item,
                 episode = episode,
                 minSizeBytes = minSizeBytes,
-                strictYearAndFullTitle = true
+                strictYearAndFullTitle = true,
+                alternativeTitles = alternativeTitles
             )
         }
 
@@ -99,15 +136,21 @@ class StreamResolver(
                     item = item,
                     episode = episode,
                     minSizeBytes = minSizeBytes,
-                    strictYearAndFullTitle = false
+                    strictYearAndFullTitle = false,
+                    alternativeTitles = alternativeTitles
                 )
             }
         }
 
         // 3. Fallback search wave: if the initial queries (e.g. "Title 2024" or long colon subtitle)
-        //    yielded no validated files, run a broader search using plain/short title variants without year.
+        //    yielded no validated files, run a broader search using plain/short/alternative title variants.
         if (parsedList.isEmpty()) {
-            val fallbackQueries = buildFallbackSearchQueries(item, episode, alreadyTried = queries.toSet())
+            val fallbackQueries = buildFallbackSearchQueries(
+                item = item,
+                episode = episode,
+                alreadyTried = queries.toSet(),
+                alternativeTitles = alternativeTitles
+            )
             if (fallbackQueries.isNotEmpty()) {
                 val extraFiles = fallbackQueries.flatMap { fq ->
                     listOf(
@@ -123,7 +166,8 @@ class StreamResolver(
                         item = item,
                         episode = episode,
                         minSizeBytes = minSizeBytes,
-                        strictYearAndFullTitle = false
+                        strictYearAndFullTitle = false,
+                        alternativeTitles = alternativeTitles
                     )
                 }
             }
@@ -174,39 +218,80 @@ class StreamResolver(
     }
 
     /**
-     * Lightweight availability probe used for catalog cards (Home rows, search results).
-     * Uses exactly the same file-matching rules as [resolveStreams] (relaxed mode), so a title
-     * marked as available here will always yield streams when opened in the detail screen.
+     * Rich availability probe used for catalog cards (Home/Movies/Series/Kids/Search).
+     * Reuses the exact same matching & parsing rules as [resolveStreams] (relaxed mode)
+     * and returns aggregated quality/language/HDR/audio metadata instead of discarding it.
      */
-    suspend fun checkAvailability(item: CatalogItem, token: String): Boolean = coroutineScope {
+    suspend fun probeAvailability(item: CatalogItem, token: String): MediaAvailability = coroutineScope {
         val queries = buildAvailabilityQueries(item)
         val files = queries.map { q ->
             async { webshareApi.searchVideos(q, token, sort = "", limit = 50).getOrNull().orEmpty() }
         }.awaitAll().flatten().distinctBy { it.ident }
-        countMatchingFiles(item, files) > 0
+        val matched = findMatchingStreams(item, files)
+        summarizeAvailability(item.id, matched)
     }
 
     /**
-     * Counts how many of the given raw Webshare files really belong to [item]
+     * Lightweight availability check returning true when at least one matching stream exists.
+     */
+    suspend fun checkAvailability(item: CatalogItem, token: String): Boolean =
+        probeAvailability(item, token).available
+
+    /**
+     * Aggregates parsed Webshare streams into a compact [MediaAvailability] summary.
+     */
+    fun summarizeAvailability(
+        mediaId: String,
+        streams: List<ParsedStream>,
+        checkedAt: Long = System.currentTimeMillis()
+    ): MediaAvailability {
+        if (streams.isEmpty()) {
+            return MediaAvailability(
+                mediaId = mediaId,
+                available = false,
+                checkedAt = checkedAt
+            )
+        }
+        val sorted = streams.sortedByDescending { it.score }
+        val best = sorted.first()
+        val bestQuality = sorted.maxByOrNull { it.quality.rank }?.quality
+        return MediaAvailability(
+            mediaId = mediaId,
+            available = true,
+            bestQuality = bestQuality,
+            hasCzDub = sorted.any { it.language == AudioLanguage.CZ_SK },
+            hasCzSub = sorted.any { it.language == AudioLanguage.CZ_SUB },
+            hasEnOrig = sorted.any { it.language == AudioLanguage.EN_ORIG },
+            hasHdr = sorted.any { it.isHdr },
+            hasDolbyVision = sorted.any { it.isDolbyVision },
+            hasSurround51 = sorted.any { it.isSurround51 },
+            streamCount = sorted.size,
+            bestIdent = best.file.ident,
+            bestSizeBytes = best.file.sizeBytes,
+            checkedAt = checkedAt
+        )
+    }
+
+    /**
+     * Returns all raw Webshare files that really belong to [item], parsed and sorted by score
      * (movie: title + year + no episode marker; series: title + any SxxEyy episode marker).
      */
-    fun countMatchingFiles(item: CatalogItem, files: List<WebshareFile>): Int {
-        if (files.isEmpty()) return 0
-        val anyEpisodeRegex = Regex("(?i)\\bS(\\d{1,2})[._ -]?E(\\d{1,3})\\b|\\b(\\d{1,2})x(\\d{2})\\b")
-        return files.count { file ->
+    fun findMatchingStreams(item: CatalogItem, files: List<WebshareFile>): List<ParsedStream> {
+        if (files.isEmpty()) return emptyList()
+        return files.mapNotNull { file ->
             if (item.type == MediaType.SERIES) {
-                val match = anyEpisodeRegex.find(file.name) ?: return@count false
+                val match = ANY_EPISODE_CAPTURE_REGEX.find(file.name) ?: return@mapNotNull null
                 val season = match.groupValues[1].ifEmpty { match.groupValues[3] }.toIntOrNull()
-                    ?: return@count false
+                    ?: return@mapNotNull null
                 val episodeNum = match.groupValues[2].ifEmpty { match.groupValues[4] }.toIntOrNull()
-                    ?: return@count false
+                    ?: return@mapNotNull null
                 parseAndValidateFile(
                     file = file,
                     item = item,
                     episode = EpisodeInfo(seasonNumber = season, episodeNumber = episodeNum, title = "", overview = ""),
                     minSizeBytes = 45L * 1024 * 1024,
                     strictYearAndFullTitle = false
-                ) != null
+                )
             } else {
                 parseAndValidateFile(
                     file = file,
@@ -214,10 +299,16 @@ class StreamResolver(
                     episode = null,
                     minSizeBytes = 110L * 1024 * 1024,
                     strictYearAndFullTitle = false
-                ) != null
+                )
             }
-        }
+        }.sortedByDescending { it.score }
     }
+
+    /**
+     * Counts how many of the given raw Webshare files really belong to [item].
+     */
+    fun countMatchingFiles(item: CatalogItem, files: List<WebshareFile>): Int =
+        findMatchingStreams(item, files).size
 
     private fun buildAvailabilityQueries(item: CatalogItem): List<String> {
         val all = buildSearchQueries(item, null)
@@ -248,7 +339,7 @@ class StreamResolver(
             // If title contains hyphenated words like "Spider-Man", "X-Men", "Ant-Man",
             // also add the joined compound form ("Spiderman", "Xmen", "Antman")
             if (cleaned.contains('-')) {
-                val compound = cleaned.replace(Regex("(?<=\\p{L})-(?=\\p{L})"), "")
+                val compound = cleaned.replace(HYPHEN_JOIN_REGEX, "")
                 val compoundDeaccented = normalizeTextPreservingSpaces(compound)
                 titleVariants.add(compound)
                 if (compoundDeaccented.isNotEmpty()) {
@@ -260,7 +351,7 @@ class StreamResolver(
                 val subtitleOnly = cleaned.substringAfter(':').trim()
                 val prefixOnly = cleaned.substringBefore(':').trim()
                 if (prefixOnly.contains('-')) {
-                    val compoundPrefix = prefixOnly.replace(Regex("(?<=\\p{L})-(?=\\p{L})"), "")
+                    val compoundPrefix = prefixOnly.replace(HYPHEN_JOIN_REGEX, "")
                     titleVariants.add("$compoundPrefix $subtitleOnly".trim())
                 }
             }
@@ -299,13 +390,47 @@ class StreamResolver(
         return queries.take(6)
     }
 
+    /**
+     * Parses a raw Webshare file directly into a [ParsedStream] (used when playing a file
+     * straight from the "Soubory Webshare" search filter tab).
+     */
+    fun parseDirectFile(file: WebshareFile): ParsedStream {
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val nameWithoutExt = file.name.substringBeforeLast('.')
+        val isEpisode = ANY_EPISODE_MARKER_REGEX.containsMatchIn(nameWithoutExt)
+        val quality = detectQuality(nameWithoutExt, file.sizeBytes, isEpisode)
+        val language = detectLanguage(
+            rawFilename = file.name,
+            nameWithoutExt = nameWithoutExt,
+            hasLocalizedCzechTitleInFile = false,
+            ext = ext
+        )
+        val isDolbyVision = DOLBY_VISION_REGEX.containsMatchIn(nameWithoutExt)
+        val isHdr = isDolbyVision || HDR_REGEX.containsMatchIn(nameWithoutExt)
+        val isHevc = HEVC_REGEX.containsMatchIn(nameWithoutExt)
+        val isSurround = SURROUND_REGEX.containsMatchIn(nameWithoutExt)
+        return ParsedStream(
+            file = file,
+            quality = quality,
+            language = language,
+            isHdr = isHdr,
+            isDolbyVision = isDolbyVision,
+            isHevc = isHevc,
+            isSurround51 = isSurround,
+            extension = ext.uppercase().ifEmpty { "MKV" },
+            score = 100
+        )
+    }
+
     private fun buildFallbackSearchQueries(
         item: CatalogItem,
         episode: EpisodeInfo?,
-        alreadyTried: Set<String>
+        alreadyTried: Set<String>,
+        alternativeTitles: List<String> = emptyList()
     ): List<String> {
         val candidates = linkedSetOf<String>()
-        val rawTitles = listOf(item.title.trim(), item.originalTitle.trim()).distinct()
+        val rawTitles = (listOf(item.title.trim(), item.originalTitle.trim()) + alternativeTitles.take(3).map { it.trim() })
+            .distinct()
         for (t in rawTitles) {
             if (t.isEmpty()) continue
             val deaccented = normalizeTextPreservingSpaces(t)
@@ -332,7 +457,7 @@ class StreamResolver(
                 }
             }
         }
-        return candidates.filter { it.isNotBlank() && it !in alreadyTried }.take(4)
+        return candidates.filter { it.isNotBlank() && it !in alreadyTried }.take(5)
     }
 
     private data class TitleMatchScore(
@@ -346,7 +471,8 @@ class StreamResolver(
         item: CatalogItem,
         episode: EpisodeInfo?,
         minSizeBytes: Long,
-        strictYearAndFullTitle: Boolean
+        strictYearAndFullTitle: Boolean,
+        alternativeTitles: List<String> = emptyList()
     ): ParsedStream? {
         if (file.passwordProtected) return null
         if (file.sizeBytes < minSizeBytes) return null
@@ -374,19 +500,18 @@ class StreamResolver(
             val strictEpRegex = Regex(
                 "(?i)(?:\\bS0?$s[._ -]?E0?$e\\b|\\b0?${s}x0?$e\\b|\\b$s\\.\\s*serie.*\\b$e\\.\\s*dil\\b)"
             )
-            val anyEpRegex = Regex("(?i)\\b(S\\d{1,2}[._ -]?E\\d{1,2}|\\d{1,2}x\\d{2})\\b")
             if (strictYearAndFullTitle) {
                 if (!strictEpRegex.containsMatchIn(nameWithoutExt)) return null
             } else {
                 // Reject if it belongs to a different episode, or has no episode marker at all
-                if (anyEpRegex.containsMatchIn(nameWithoutExt) && !strictEpRegex.containsMatchIn(nameWithoutExt)) {
+                if (ANY_EPISODE_MARKER_REGEX.containsMatchIn(nameWithoutExt) && !strictEpRegex.containsMatchIn(nameWithoutExt)) {
                     return null
                 }
                 if (!epRegex.containsMatchIn(nameWithoutExt)) return null
             }
         } else {
             // Movie validation: ALWAYS reject TV series episodes
-            if (Regex("(?i)\\b(S\\d{1,2}[._ -]?E\\d{1,2}|\\d{1,2}x\\d{2})\\b").containsMatchIn(nameWithoutExt)) {
+            if (ANY_EPISODE_MARKER_REGEX.containsMatchIn(nameWithoutExt)) {
                 return null
             }
 
@@ -394,7 +519,7 @@ class StreamResolver(
             // If the filename explicitly contains a 4-digit release year (e.g. 2000 vs 2002),
             // verify it matches the catalog item's release year!
             if (item.year != null) {
-                val fileYears = Regex("\\b(19[5-9]\\d|20[0-2]\\d)\\b")
+                val fileYears = YEAR_REGEX
                     .findAll(nameWithoutExt)
                     .mapNotNull { it.value.toIntOrNull() }
                     .filter { it != 1080 && it != 2160 }
@@ -428,7 +553,22 @@ class StreamResolver(
             strictAllTokens = strictYearAndFullTitle
         )
 
-        if (!czMatch.isMatch && !origMatch.isMatch) {
+        val altMatch = if (!czMatch.isMatch && !origMatch.isMatch && alternativeTitles.isNotEmpty()) {
+            alternativeTitles.asSequence()
+                .map { alt ->
+                    evaluateTitleMatch(
+                        targetTitle = alt,
+                        fileTitleTokens = fileTitleTokens,
+                        fileFullTokens = fileFullTokens,
+                        fileTitleCollapsed = fileTitleCollapsed,
+                        fileFullCollapsed = fileFullCollapsed,
+                        strictAllTokens = strictYearAndFullTitle
+                    )
+                }
+                .firstOrNull { it.isMatch }
+        } else null
+
+        if (!czMatch.isMatch && !origMatch.isMatch && altMatch == null) {
             return null
         }
 
@@ -439,18 +579,20 @@ class StreamResolver(
         val language = detectLanguage(
             rawFilename = file.name,
             nameWithoutExt = nameWithoutExt,
-            hasLocalizedCzechTitleInFile = czMatch.isMatch && !normCz.equals(normOrig, ignoreCase = true)
+            hasLocalizedCzechTitleInFile = czMatch.isMatch && !normCz.equals(normOrig, ignoreCase = true),
+            ext = ext
         )
-        val isDolbyVision = Regex("(?i)\\b(dovi|dolby[._ -]?vision|dv)\\b").containsMatchIn(nameWithoutExt)
-        val isHdr = isDolbyVision || Regex("(?i)\\b(hdr|hdr10|hdr10plus)\\b").containsMatchIn(nameWithoutExt)
-        val isHevc = Regex("(?i)\\b(hevc|x265|h265|h\\.265)\\b").containsMatchIn(nameWithoutExt)
-        val isSurround = Regex("(?i)\\b(5\\.1|7\\.1|dts|atmos|truehd|eac3|dd5|ac3)\\b").containsMatchIn(nameWithoutExt)
+        val isDolbyVision = DOLBY_VISION_REGEX.containsMatchIn(nameWithoutExt)
+        val isHdr = isDolbyVision || HDR_REGEX.containsMatchIn(nameWithoutExt)
+        val isHevc = HEVC_REGEX.containsMatchIn(nameWithoutExt)
+        val isSurround = SURROUND_REGEX.containsMatchIn(nameWithoutExt)
 
         val hasExactYearInFile = item.year != null &&
             Regex("\\b${item.year}\\b").containsMatchIn(nameWithoutExt)
 
-        val bestMatchRatio = maxOf(czMatch.matchedRatio, origMatch.matchedRatio)
-        val isExactAllTokens = czMatch.isExactAllTokens || origMatch.isExactAllTokens
+        val bestMatchRatio = maxOf(czMatch.matchedRatio, origMatch.matchedRatio, altMatch?.matchedRatio ?: 0.0)
+        val isExactAllTokens = czMatch.isExactAllTokens || origMatch.isExactAllTokens || (altMatch?.isExactAllTokens == true)
+        val hasExplicitCzTag = CZ_DUB_REGEX.containsMatchIn(nameWithoutExt)
 
         val score = computeStreamScore(
             file = file,
@@ -462,7 +604,8 @@ class StreamResolver(
             exactTitleMatch = isExactAllTokens,
             matchRatio = bestMatchRatio,
             hasExactYearInFile = hasExactYearInFile,
-            isEpisode = isEpisode
+            isEpisode = isEpisode,
+            hasExplicitCzTag = hasExplicitCzTag
         )
 
         return ParsedStream(
@@ -577,7 +720,7 @@ class StreamResolver(
         } else if (!targetTitle.contains(':')) {
             // Unnumbered base movie (e.g. "Spider-Man", "Gladiátor", "Matrix", "Duna"):
             // If file's title portion ends with a sequel number like "2", "3", "4", reject it!
-            val unexpectedSequelNumbers = fileTitleNumbers.filter { it in setOf("2", "3", "4", "5") }
+            val unexpectedSequelNumbers = fileTitleNumbers.filter { it in SEQUEL_NUMBERS }
             if (unexpectedSequelNumbers.isNotEmpty()) {
                 return TitleMatchScore(false, false, 0.0)
             }
@@ -611,11 +754,8 @@ class StreamResolver(
      * technical tag (year, S01E01, 1080p, 4K, BluRay, WEB-DL, CZ, etc.).
      */
     private fun extractTitlePortionFromFilename(nameWithoutExt: String): String {
-        val spaced = nameWithoutExt.replace(Regex("[._]+"), " ")
-        val cutRegex = Regex(
-            "(?i)\\b((19[5-9]\\d|20[0-2]\\d)|S\\d{1,2}E\\d{1,2}|\\d{1,2}x\\d{2}|2160p|1080p|1080i|720p|480p|576p|4K|UHD|BluRay|Blu-Ray|BDRip|BRRip|REMUX|WEB-?DL|WEBRip|DVDRip|HDRip|TVRip|HEVC|x264|x265|H264|H265|AVC|CZ|CZE|SK|EN|ENG|DABING|CZDAB|TITULKY|CZSUB)\\b"
-        )
-        val match = cutRegex.find(spaced)
+        val spaced = nameWithoutExt.replace(DOT_UNDERSCORE_REGEX, " ")
+        val match = TITLE_CUT_REGEX.find(spaced)
         return if (match != null && match.range.first > 1) {
             spaced.substring(0, match.range.first).trim()
         } else {
@@ -635,13 +775,13 @@ class StreamResolver(
     private fun detectQuality(name: String, sizeBytes: Long, isEpisode: Boolean): VideoQuality {
         val gb = sizeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
         return when {
-            Regex("(?i)\\b(2160p|4k|uhd|3840x2160)\\b").containsMatchIn(name) -> VideoQuality.UHD_4K
-            Regex("(?i)\\b(1080p|1080i|fhd|fullhd|1920x1080|bluray|bdrip|remux)\\b").containsMatchIn(name) -> {
-                if (gb >= 14.0 && !Regex("(?i)\\b1080p\\b").containsMatchIn(name)) VideoQuality.UHD_4K
+            QUALITY_4K_REGEX.containsMatchIn(name) -> VideoQuality.UHD_4K
+            QUALITY_1080_REGEX.containsMatchIn(name) -> {
+                if (gb >= 14.0 && !QUALITY_EXACT_1080P_REGEX.containsMatchIn(name)) VideoQuality.UHD_4K
                 else VideoQuality.FHD_1080P
             }
-            Regex("(?i)\\b(720p|1280x720|hdrip)\\b").containsMatchIn(name) -> VideoQuality.HD_720P
-            Regex("(?i)\\b(480p|576p|dvdrip|tvrip|xvid|divx)\\b").containsMatchIn(name) -> VideoQuality.SD
+            QUALITY_720_REGEX.containsMatchIn(name) -> VideoQuality.HD_720P
+            QUALITY_SD_REGEX.containsMatchIn(name) -> VideoQuality.SD
             else -> {
                 // Heuristic fallback based on file size
                 if (isEpisode) {
@@ -663,20 +803,21 @@ class StreamResolver(
         }
     }
 
-    private fun detectLanguage(rawFilename: String, nameWithoutExt: String, hasLocalizedCzechTitleInFile: Boolean): AudioLanguage {
-        val hasCzDubTag = Regex(
-            "(?i)(?:\\b(cz|cze|ces|cesky|česky|sk|svk|slovensky|dabing|dab|czdab|skdab|dual)\\b|cz[._+-]en|en[._+-]cz)"
-        ).containsMatchIn(nameWithoutExt)
-
-        val hasSubOnlyTag = Regex(
-            "(?i)\\b(czsub|cztit|titulky|cz[._ -]?sub|sub[._ -]?cz)\\b"
-        ).containsMatchIn(nameWithoutExt)
-
+    private fun detectLanguage(
+        rawFilename: String,
+        nameWithoutExt: String,
+        hasLocalizedCzechTitleInFile: Boolean,
+        ext: String
+    ): AudioLanguage {
+        val hasCzDubTag = CZ_DUB_REGEX.containsMatchIn(nameWithoutExt)
+        val hasSubOnlyTag = CZ_SUB_REGEX.containsMatchIn(nameWithoutExt) ||
+            EXPLICIT_EN_SUB_REGEX.containsMatchIn(nameWithoutExt)
         val hasCzechDiacritics = rawFilename.any { it.lowercaseChar() in CZECH_DIACRITICS }
+        val isMultiMkv = ext == "mkv" && MULTI_AUDIO_REGEX.containsMatchIn(nameWithoutExt)
 
         return when {
-            hasSubOnlyTag && !Regex("(?i)\\b(dabing|czdab)\\b").containsMatchIn(nameWithoutExt) -> AudioLanguage.CZ_SUB
-            hasCzDubTag || hasCzechDiacritics || hasLocalizedCzechTitleInFile -> AudioLanguage.CZ_SK
+            hasSubOnlyTag && !EXPLICIT_DUB_REGEX.containsMatchIn(nameWithoutExt) -> AudioLanguage.CZ_SUB
+            hasCzDubTag || hasCzechDiacritics || hasLocalizedCzechTitleInFile || isMultiMkv -> AudioLanguage.CZ_SK
             else -> AudioLanguage.EN_ORIG
         }
     }
@@ -691,7 +832,8 @@ class StreamResolver(
         exactTitleMatch: Boolean,
         matchRatio: Double,
         hasExactYearInFile: Boolean,
-        isEpisode: Boolean
+        isEpisode: Boolean,
+        hasExplicitCzTag: Boolean = false
     ): Int {
         var score = 0
         if (exactTitleMatch) score += 280
@@ -730,6 +872,7 @@ class StreamResolver(
         }
 
         score += language.rank * 30
+        if (hasExplicitCzTag) score += 25
         return score
     }
 
@@ -800,21 +943,15 @@ class StreamResolver(
 
     private fun normalizeTextPreservingSpaces(text: String): String {
         val lower = text.lowercase()
-        val map = mapOf(
-            'á' to 'a', 'č' to 'c', 'ď' to 'd', 'é' to 'e', 'ě' to 'e',
-            'í' to 'i', 'ň' to 'n', 'ó' to 'o', 'ř' to 'r', 'š' to 's',
-            'ť' to 't', 'ú' to 'u', 'ů' to 'u', 'ý' to 'y', 'ž' to 'z',
-            'ľ' to 'l', 'ĺ' to 'l', 'ô' to 'o', 'ä' to 'a', 'ŕ' to 'r'
-        )
         val sb = StringBuilder(lower.length)
         for (ch in lower) {
-            val mapped = map[ch] ?: ch
+            val mapped = DIACRITICS_MAP[ch] ?: ch
             if (mapped in 'a'..'z' || mapped in '0'..'9') {
                 sb.append(mapped)
             } else {
                 sb.append(' ')
             }
         }
-        return sb.toString().trim().replace(Regex("\\s+"), " ")
+        return sb.toString().trim().replace(MULTI_SPACE_REGEX, " ")
     }
 }

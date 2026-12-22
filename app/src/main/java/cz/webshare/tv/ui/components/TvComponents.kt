@@ -1,8 +1,16 @@
 package cz.webshare.tv.ui.components
 
 import android.view.KeyEvent
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -10,7 +18,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.BringIntoViewResponder
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewResponder
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +34,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -39,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.focus.FocusDirection
@@ -46,11 +60,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -68,7 +84,9 @@ import androidx.compose.ui.window.PopupProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import cz.webshare.tv.model.CatalogItem
+import cz.webshare.tv.model.MediaAvailability
 import cz.webshare.tv.model.MediaType
+import cz.webshare.tv.model.VideoQuality
 import cz.webshare.tv.model.WatchProgressItem
 import kotlinx.coroutines.delay
 
@@ -286,15 +304,18 @@ fun TvNavTabItem(
  * Clean Netflix-style vertical poster card for Android TV D-Pad navigation.
  * Uncluttered poster artwork when unfocused; reveals crisp white focus frame and title when focused.
  */
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TvPosterCard(
     item: CatalogItem,
     onFocused: (CatalogItem) -> Unit,
     onClick: (CatalogItem) -> Unit,
     modifier: Modifier = Modifier,
+    availability: MediaAvailability? = null,
     width: Dp = 136.dp,
     height: Dp = 200.dp,
     rankNumber: Int? = null,
+    enableExpandedPreview: Boolean = false,
     bringIntoViewTop: Dp = 0.dp,
     bringIntoViewBottom: Dp = 0.dp,
     bringIntoViewHorizontal: Dp = 32.dp
@@ -302,14 +323,39 @@ fun TvPosterCard(
     val context = LocalContext.current
     val focusRegistry = LocalFocusRestoreRegistry.current
     val cardFocusRequester = remember { FocusRequester() }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
     var isFocused by remember { mutableStateOf(false) }
+    var isExpanded by remember { mutableStateOf(false) }
     var imageFailed by remember(item.posterUrl) { mutableStateOf(false) }
+    var backdropFailed by remember(item.backdropUrl) { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
+
+    LaunchedEffect(isFocused, enableExpandedPreview, rankNumber) {
+        if (isFocused && enableExpandedPreview && rankNumber == null) {
+            delay(480L)
+            isExpanded = true
+        } else {
+            isExpanded = false
+        }
+    }
+
+    LaunchedEffect(isExpanded) {
+        if (isExpanded) {
+            delay(260L)
+            runCatching { bringIntoViewRequester.bringIntoView() }
+        }
+    }
 
     val scale by animateFloatAsState(
         targetValue = if (isFocused) 1.08f else 1.0f,
-        animationSpec = tween(120),
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
         label = "card_scale"
+    )
+
+    val animatedWidth by animateDpAsState(
+        targetValue = if (isExpanded) 268.dp else width,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 320f),
+        label = "card_width"
     )
 
     val imageRequest = remember(item.posterUrl) {
@@ -322,149 +368,254 @@ fun TvPosterCard(
         }
     }
 
-    Box(
-        modifier = modifier
-            .width(width)
-            .height(height)
-            .tvBringIntoViewPadding(
-                horizontalPadding = bringIntoViewHorizontal,
-                topPadding = bringIntoViewTop,
-                bottomPadding = bringIntoViewBottom
-            )
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(RoundedCornerShape(6.dp))
-            .background(TvColors.SurfaceDark)
-            .border(
-                width = if (isFocused) 2.5.dp else 0.dp,
-                color = if (isFocused) Color.White else Color.Transparent,
-                shape = RoundedCornerShape(6.dp)
-            )
-            .focusRequester(cardFocusRequester)
-            .onFocusChanged {
-                isFocused = it.isFocused
-                if (it.isFocused) {
-                    focusRegistry?.lastFocusedRequester = cardFocusRequester
-                    onFocused(item)
-                }
-            }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = { onClick(item) }
-            )
-    ) {
-        // Subtle dark fallback canvas
+    val backdropRequest = remember(item.backdropUrl, item.posterUrl) {
+        val url = item.backdropUrl?.takeIf { it.isNotEmpty() } ?: item.posterUrl?.takeIf { it.isNotEmpty() }
+        url?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(536, 400)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    val cardShape = RoundedCornerShape(10.dp)
+    val cardBox: @Composable (Modifier) -> Unit = { cardMod ->
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0xFF24161A), Color(0xFF141414))
-                    )
+            modifier = cardMod
+                .width(animatedWidth)
+                .height(height)
+                .tvBringIntoViewPadding(
+                    horizontalPadding = bringIntoViewHorizontal,
+                    topPadding = bringIntoViewTop,
+                    bottomPadding = bringIntoViewBottom
                 )
-        )
-
-        if (imageRequest != null && !imageFailed) {
-            AsyncImage(
-                model = imageRequest,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                onError = { imageFailed = true },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // Minimal Netflix "W" series badge or Top 10 ribbon
-        if (rankNumber != null) {
+                .bringIntoViewRequester(bringIntoViewRequester)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .shadow(
+                    elevation = if (isFocused) 12.dp else 0.dp,
+                    shape = cardShape,
+                    ambientColor = Color.White,
+                    spotColor = Color.White
+                )
+                .clip(cardShape)
+                .background(TvColors.SurfaceDark)
+                .border(
+                    width = if (isFocused) 2.5.dp else 0.dp,
+                    color = if (isFocused) Color.White else Color.Transparent,
+                    shape = cardShape
+                )
+                .focusRequester(cardFocusRequester)
+                .onFocusChanged {
+                    isFocused = it.isFocused
+                    if (it.isFocused) {
+                        focusRegistry?.lastFocusedRequester = cardFocusRequester
+                        onFocused(item)
+                    }
+                }
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = { onClick(item) }
+                )
+        ) {
+            // Subtle dark fallback canvas
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .clip(RoundedCornerShape(bottomStart = 6.dp))
-                    .background(TvColors.NetflixRed)
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = "TOP $rankNumber",
-                    color = Color.White,
-                    fontSize = 8.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
-                )
-            }
-        } else if (item.type == MediaType.SERIES) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(Color(0xCC0A0A0A))
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = "SERIÁL",
-                    color = Color(0xFFE5E5E5),
-                    fontSize = 7.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.6.sp,
-                    maxLines = 1
-                )
-            }
-        }
-
-        // Show title overlay if poster URL is missing/failed OR when card is focused
-        if (imageRequest == null || imageFailed || isFocused) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
+                    .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color(0xCC0A0A0A),
-                                Color(0xF50A0A0A)
-                            )
+                            listOf(Color(0xFF24161A), Color(0xFF141414))
                         )
                     )
-                    .padding(horizontal = 8.dp, vertical = 7.dp)
-            ) {
-                Column {
-                    Text(
-                        text = item.title,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+            )
+
+            Crossfade(
+                targetState = isExpanded && backdropRequest != null && !backdropFailed,
+                animationSpec = tween(durationMillis = 260),
+                label = "card_art_crossfade"
+            ) { showBackdrop ->
+                if (showBackdrop && backdropRequest != null) {
+                    AsyncImage(
+                        model = backdropRequest,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        onError = { backdropFailed = true },
+                        modifier = Modifier.fillMaxSize()
                     )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (item.year != null) {
+                } else if (imageRequest != null && !imageFailed) {
+                    AsyncImage(
+                        model = imageRequest,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        onError = { imageFailed = true },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+
+            // Minimal series badge (ranked Top 10 numbers are rendered cleanly beside the poster)
+            if (rankNumber == null && item.type == MediaType.SERIES) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0xCC0A0A0A))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "SERIÁL",
+                        color = Color(0xFFE5E5E5),
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Compact Webshare quality/language badge from SQLite availability cache
+            val badgeText = availability?.shortBadge
+            if (!badgeText.isNullOrEmpty()) {
+                val badgeTextColor = when {
+                    availability.bestQuality == VideoQuality.UHD_4K -> TvColors.AccentGold
+                    availability.hasCzDub -> TvColors.VipGreen
+                    else -> Color(0xFFE5E5E5)
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0xD90A0A0A))
+                        .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeTextColor,
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.3.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            // Show title overlay if poster URL is missing/failed OR when card is focused
+            if (imageRequest == null || imageFailed || isFocused) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color(0xCC0A0A0A),
+                                    Color(0xF50A0A0A)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 8.dp, vertical = 7.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = item.title,
+                            color = Color.White,
+                            fontSize = if (isExpanded) 13.sp else 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = if (isExpanded) 1 else 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (item.year != null) {
+                                Text(
+                                    text = item.year.toString(),
+                                    color = TvColors.TextSecondary,
+                                    fontSize = 9.sp,
+                                    maxLines = 1
+                                )
+                            }
+                            item.displayRating?.let { rating ->
+                                Text(
+                                    text = "★ $rating",
+                                    color = TvColors.AccentGold,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            if (isExpanded && item.genres.isNotEmpty()) {
+                                Text(
+                                    text = item.genres.take(2).joinToString(" · "),
+                                    color = TvColors.TextSecondary,
+                                    fontSize = 9.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (isExpanded && availability != null && availability.heroBadges.isNotEmpty()) {
                             Text(
-                                text = item.year.toString(),
-                                color = TvColors.TextSecondary,
-                                fontSize = 9.sp,
-                                maxLines = 1
+                                text = availability.heroBadges.joinToString(" · "),
+                                color = if (availability.bestQuality == VideoQuality.UHD_4K) {
+                                    TvColors.AccentGold
+                                } else {
+                                    TvColors.VipGreen
+                                },
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        item.displayRating?.let { rating ->
-                            Text(
-                                text = "${(rating.toDoubleOrNull()?.times(10)?.toInt() ?: 85)}% shoda",
-                                color = TvColors.VipGreen,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
-                            )
+                        if (isExpanded) {
+                            val cleanOverview = item.overview.takeIf {
+                                it.isNotBlank() && !it.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
+                            }
+                            if (!cleanOverview.isNullOrBlank()) {
+                                Text(
+                                    text = cleanOverview,
+                                    color = Color(0xFFD4D8E0),
+                                    fontSize = 9.sp,
+                                    lineHeight = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (rankNumber != null) {
+        Row(
+            modifier = modifier.zIndex(if (isFocused) 1f else 0f),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                text = rankNumber.toString(),
+                color = if (isFocused) Color.White else Color(0x99E5E5E5),
+                fontSize = 56.sp,
+                lineHeight = 56.sp,
+                fontWeight = FontWeight.Black,
+                modifier = Modifier.padding(end = 4.dp, bottom = 2.dp)
+            )
+            cardBox(Modifier)
+        }
+    } else {
+        cardBox(modifier.zIndex(if (isFocused) 1f else 0f))
     }
 }
 
@@ -539,6 +690,12 @@ fun TvContinueWatchingCard(
                     scaleX = scale
                     scaleY = scale
                 }
+                .shadow(
+                    elevation = if (isFocused || showPopoverMenu) 12.dp else 0.dp,
+                    shape = RoundedCornerShape(10.dp),
+                    ambientColor = Color.White,
+                    spotColor = Color.White
+                )
                 .clip(RoundedCornerShape(10.dp))
                 .background(TvColors.SurfaceDark)
                 .border(
@@ -1138,6 +1295,172 @@ fun Modifier.tvTrapHorizontalEdge(
                 (isLast && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
         } else {
             false
+        }
+    }
+}
+
+@Composable
+fun rememberShimmerBrush(): Brush {
+    val transition = rememberInfiniteTransition(label = "shimmer")
+    val translateAnim by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 900f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmer_translate"
+    )
+    return Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF171923),
+            Color(0xFF262A3B),
+            Color(0xFF171923)
+        ),
+        start = Offset(translateAnim - 300f, 0f),
+        end = Offset(translateAnim, 200f)
+    )
+}
+
+@Composable
+fun HomeCatalogSkeleton(modifier: Modifier = Modifier) {
+    val shimmer = rememberShimmerBrush()
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        // Hero Billboard skeleton
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .background(shimmer)
+                .padding(horizontal = 32.dp, vertical = 28.dp),
+            contentAlignment = Alignment.BottomStart
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(340.dp)
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0x33FFFFFF))
+                )
+                Box(
+                    modifier = Modifier
+                        .width(220.dp)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0x22FFFFFF))
+                )
+                Box(
+                    modifier = Modifier
+                        .width(440.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0x1AFFFFFF))
+                )
+            }
+        }
+
+        // 2 rows of 6 poster card skeletons
+        repeat(2) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 32.dp)
+                        .width(180.dp)
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(shimmer)
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 32.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    userScrollEnabled = false
+                ) {
+                    items(6) {
+                        Box(
+                            modifier = Modifier
+                                .width(136.dp)
+                                .height(200.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(shimmer)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EpisodeListSkeleton(count: Int = 4) {
+    val shimmer = rememberShimmerBrush()
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        repeat(count) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TvColors.SurfaceDark)
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(144.dp)
+                        .height(82.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(shimmer)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(240.dp)
+                            .height(18.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(shimmer)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.85f)
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(shimmer)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchGridSkeleton(count: Int = 10) {
+    val shimmer = rememberShimmerBrush()
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 136.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 40.dp),
+        userScrollEnabled = false,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(count) {
+            Box(
+                modifier = Modifier
+                    .width(136.dp)
+                    .height(200.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(shimmer)
+            )
         }
     }
 }
