@@ -115,15 +115,26 @@ fun TopNavigationBar(
     var focusedTab by remember(activeTab) { mutableStateOf(activeTab) }
 
     val barAlpha by animateFloatAsState(
-        targetValue = if (isScrolledDown && !isNavBarFocused) 0.58f else 1.0f,
+        targetValue = if (isScrolledDown && !isNavBarFocused) 0.72f else 1.0f,
         animationSpec = tween(durationMillis = 240),
         label = "nav_bar_alpha"
     )
 
+    val topScrimBrush = if (isScrolledDown) {
+        Brush.verticalGradient(
+            0.0f to Color(0xCC0A0A0A),
+            0.75f to Color(0x550A0A0A),
+            1.0f to Color.Transparent
+        )
+    } else {
+        Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(58.dp)
+            .height(56.dp)
+            .background(topScrimBrush)
             .graphicsLayer { alpha = barAlpha }
             .padding(horizontal = 32.dp)
     ) {
@@ -151,9 +162,9 @@ fun TopNavigationBar(
             modifier = Modifier
                 .align(Alignment.Center)
                 .clip(RoundedCornerShape(50))
-                .background(Color(0xA814161F))
-                .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(50))
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .background(Color(0x9914161F))
+                .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(50))
+                .padding(horizontal = 5.dp, vertical = 4.dp)
                 .onFocusChanged { isNavBarFocused = it.hasFocus }
                 .onPreviewKeyEvent { event ->
                     if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
@@ -177,7 +188,7 @@ fun TopNavigationBar(
                     }
                 },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             NavTab.entries.forEach { tab ->
                 val requester = tabFocusRequesters[tab]
@@ -334,21 +345,11 @@ fun HomeCatalogScreen(
         if (isLoading && filteredSections.isEmpty()) {
             HomeCatalogSkeleton()
         } else {
-            val heroItem = remember(focusedHeroItem, filteredSections) {
-                val matchingFilter = focusedHeroItem?.takeIf { filterType == null || it.type == filterType }
-                matchingFilter ?: filteredSections.firstOrNull()?.items?.firstOrNull()
-            }
-            Column(modifier = Modifier.fillMaxSize()) {
-                if (heroItem != null) {
-                    HomeHeroBillboard(item = heroItem, availabilityMap = availabilityMap)
-                }
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 42.dp)
-                ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 42.dp)
+            ) {
                     val hasTiles = showCategoryTiles && filteredSections.isNotEmpty()
                     val relevantHistory = if (filterType == null) {
                         watchHistory
@@ -547,137 +548,6 @@ fun HomeCatalogScreen(
             }
         }
     }
-}
-
-@Composable
-private fun HomeHeroBillboard(
-    item: CatalogItem,
-    availabilityMap: Map<String, MediaAvailability> = emptyMap()
-) {
-    Crossfade(
-        targetState = item,
-        animationSpec = tween(durationMillis = 320),
-        label = "home_hero_crossfade",
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(210.dp)
-    ) { hero ->
-        val heroAvailability = availabilityMap[hero.id]
-        Box(modifier = Modifier.fillMaxSize()) {
-            val bgUrl = hero.backdropUrl ?: hero.posterUrl
-            if (!bgUrl.isNullOrEmpty()) {
-                AsyncImage(
-                    model = bgUrl,
-                    contentDescription = hero.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-            // Directional dark vignette so left metadata is crisp while right artwork breathes
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0.0f to Color(0xFA090A0F),
-                            0.42f to Color(0xCC090A0F),
-                            0.78f to Color(0x44090A0F),
-                            1.0f to Color(0x22090A0F)
-                        )
-                    )
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x66090A0F),
-                            0.45f to Color.Transparent,
-                            1.0f to TvColors.Background
-                        )
-                    )
-            )
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(horizontal = 32.dp, vertical = 14.dp)
-                    .width(560.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Text(
-                    text = hero.title,
-                    color = Color.White,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Black,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                val metaParts = buildList {
-                    hero.year?.let { add(it.toString()) }
-                    hero.displayRating?.let { add("★ $it") }
-                    if (hero.genres.isNotEmpty()) add(hero.genres.take(3).joinToString(" · "))
-                }
-                if (metaParts.isNotEmpty()) {
-                    Text(
-                        text = metaParts.joinToString("  ·  "),
-                        color = Color(0xFFD4D8E0),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                val heroBadges = heroAvailability?.heroBadges.orEmpty()
-                if (heroBadges.isNotEmpty()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        heroBadges.forEach { badge ->
-                            val isGold = badge == "4K UHD" || badge == "Dolby Vision" || badge == "HDR"
-                            val isGreen = badge == "CZ DAB"
-                            TechBadgePill(
-                                text = badge,
-                                backgroundColor = when {
-                                    isGold -> Color(0x33F5C518)
-                                    isGreen -> Color(0x2E46D369)
-                                    else -> Color(0xCC1F1F1F)
-                                },
-                                textColor = when {
-                                    isGold -> TvColors.AccentGold
-                                    isGreen -> TvColors.VipGreen
-                                    else -> Color(0xFFE5E5E5)
-                                },
-                                borderColor = when {
-                                    isGold -> Color(0x66F5C518)
-                                    isGreen -> Color(0x5546D369)
-                                    else -> Color(0x33FFFFFF)
-                                }
-                            )
-                        }
-                    }
-                }
-
-                val cleanOverview = hero.overview.takeIf {
-                    it.isNotBlank() && !it.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
-                }
-                if (!cleanOverview.isNullOrBlank()) {
-                    Text(
-                        text = cleanOverview,
-                        color = TvColors.TextSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
-}
 
 @Composable
 fun MyListScreen(

@@ -1,6 +1,6 @@
 {
-  "versionCode": 20,
-  "versionName": "1.4.0",
+  "versionCode": 21,
+  "versionName": "1.4.1",
   "apkUrl": "https://raw.githubusercontent.com/pagerek/mojetelka/main/WebshareTV.apk",
-  "changelog": "SQLite cache dostupnosti s odznaky kvality a jazyka (4K/HDR/CZ), samostatné záložky Filmy a Seriály, nové řady přímo z Webshare a CZ streamovacích služeb (Netflix, Max, Disney+), filtry a nekonečné načítání kategorií, historie hledání, hledání herců a režisérů, přímé soubory Webshare, kolekce a podobné filmy v detailu."
+  "changelog": "Odstraněna Hero sekce pro více místa na řady filmů, symetrické kapsulové horní menu bez spodního podtržení a ostré hrany, plynulejší animace rozbalování a sbalování filmových karet."
 }
