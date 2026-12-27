@@ -1,6 +1,6 @@
 {
-  "versionCode": 21,
-  "versionName": "1.4.1",
+  "versionCode": 22,
+  "versionName": "1.4.2",
   "apkUrl": "https://raw.githubusercontent.com/pagerek/mojetelka/main/WebshareTV.apk",
-  "changelog": "Odstraněna Hero sekce pro více místa na řady filmů, symetrické kapsulové horní menu bez spodního podtržení a ostré hrany, plynulejší animace rozbalování a sbalování filmových karet."
+  "changelog": "Fixní obdélníková aktivní karta na prvním místě s plynulým posouváním pásu plakátů, fixní svislá pozice aktivního řádku, obrysová Top 10 čísla s překryvem plakátu, čistší neaktivní plakáty, jemný Ken Burns efekt a TMDB loga v levém horním rohu přehrávače."
 }
