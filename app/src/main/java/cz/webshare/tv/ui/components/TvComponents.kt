@@ -1,8 +1,11 @@
 package cz.webshare.tv.ui.components
 
 import android.view.KeyEvent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -14,6 +17,13 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,18 +43,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.focusGroup
@@ -66,6 +82,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.zIndex
@@ -74,6 +92,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -84,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import cz.webshare.tv.model.CatalogItem
 import cz.webshare.tv.model.MediaAvailability
@@ -91,6 +111,8 @@ import cz.webshare.tv.model.MediaType
 import cz.webshare.tv.model.VideoQuality
 import cz.webshare.tv.model.WatchProgressItem
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class FocusRestoreRegistry {
     var lastFocusedRequester: FocusRequester? = null
@@ -644,22 +666,716 @@ fun TvPosterCard(
     }
 
     if (rankNumber != null) {
+        val rankText = rankNumber.toString()
+        val strokeColor by animateColorAsState(
+            targetValue = if (isFocused) Color.White else Color(0xCC9EA4B0),
+            animationSpec = tween(durationMillis = 200),
+            label = "rank_stroke_color"
+        )
+        val strokeWidthPx = with(LocalDensity.current) { 2.8.dp.toPx() }
         Row(
             modifier = modifier.zIndex(if (isFocused) 1f else 0f),
             verticalAlignment = Alignment.Bottom
         ) {
-            Text(
-                text = rankNumber.toString(),
-                color = if (isFocused) Color.White else Color(0x99E5E5E5),
-                fontSize = 56.sp,
-                lineHeight = 56.sp,
-                fontWeight = FontWeight.Black,
-                modifier = Modifier.padding(end = 4.dp, bottom = 2.dp)
+            Box(
+                modifier = Modifier
+                    .zIndex(0f)
+                    .padding(bottom = 2.dp),
+                contentAlignment = Alignment.BottomEnd
+            ) {
+                // Dark hollow interior fill
+                Text(
+                    text = rankText,
+                    color = Color(0xFF0A0B0F),
+                    fontSize = 86.sp,
+                    lineHeight = 82.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = (-4).sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                // Crisp outer stroke (Netflix hollow Top 10 look)
+                Text(
+                    text = rankText,
+                    style = TextStyle(
+                        color = strokeColor,
+                        fontSize = 86.sp,
+                        lineHeight = 82.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = (-4).sp,
+                        drawStyle = Stroke(
+                            width = strokeWidthPx,
+                            join = StrokeJoin.Round
+                        )
+                    ),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            cardBox(
+                Modifier
+                    .offset(x = (-12).dp)
+                    .zIndex(1f)
             )
-            cardBox(Modifier)
         }
     } else {
         cardBox(modifier.zIndex(if (isFocused) 1f else 0f))
+    }
+}
+
+/**
+ * Netflix TV-style horizontal carousel where the active movie/series is ALWAYS anchored in the
+ * first (leftmost) slot as a wide rectangular card. Pressing D-Pad Left/Right keeps focus locked
+ * on this first slot, smoothly transitions its artwork & details in place, and slides the strip
+ * of portrait posters to the right (with a subtle left-edge peek of the previous poster).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun TvFixedActiveCarouselRow(
+    items: List<CatalogItem>,
+    availabilityMap: Map<String, MediaAvailability>,
+    selectedIndex: Int,
+    onSelectedIndexChange: (Int) -> Unit,
+    onFocused: (CatalogItem) -> Unit,
+    onClick: (CatalogItem) -> Unit,
+    modifier: Modifier = Modifier,
+    focusModifier: Modifier = Modifier,
+    onRowFocusChanged: ((Boolean) -> Unit)? = null,
+    portraitWidth: Dp = 136.dp,
+    expandedWidth: Dp = 356.dp,
+    cardHeight: Dp = 200.dp,
+    itemSpacing: Dp = 14.dp,
+    horizontalPadding: Dp = 32.dp
+) {
+    if (items.isEmpty()) return
+
+    val context = LocalContext.current
+    val focusRegistry = LocalFocusRestoreRegistry.current
+    val slotFocusRequester = remember { FocusRequester() }
+    val rowBringIntoViewRequester = remember { BringIntoViewRequester() }
+    val interactionSource = remember { MutableInteractionSource() }
+
+    val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
+    val activeItem = items[safeIndex]
+    val previousItem = items.getOrNull(safeIndex - 1)
+    val trailingItems = remember(items) { if (items.size > 1) items.drop(1) else emptyList() }
+
+    var isRowFocused by remember { mutableStateOf(false) }
+    var scrollDirection by remember { mutableIntStateOf(1) }
+
+    val stripListState = rememberLazyListState(initialFirstVisibleItemIndex = safeIndex)
+
+    // Keep the right-side poster strip smoothly aligned with selectedIndex
+    LaunchedEffect(safeIndex, trailingItems.size) {
+        if (trailingItems.isEmpty()) return@LaunchedEffect
+        val targetIndex = safeIndex.coerceIn(0, trailingItems.size)
+        if (abs(stripListState.firstVisibleItemIndex - targetIndex) > 5) {
+            stripListState.scrollToItem(targetIndex)
+        } else {
+            stripListState.animateScrollToItem(targetIndex)
+        }
+    }
+
+    // Notify parent of focused item for ambient lighting / hero state
+    LaunchedEffect(isRowFocused, activeItem.id) {
+        if (isRowFocused) {
+            onFocused(activeItem)
+        }
+    }
+
+    // Prefetch adjacent backdrops so Left/Right transitions have zero loading flash
+    LaunchedEffect(isRowFocused, safeIndex, items) {
+        if (!isRowFocused) return@LaunchedEffect
+        listOfNotNull(
+            items.getOrNull(safeIndex + 1),
+            items.getOrNull(safeIndex + 2),
+            items.getOrNull(safeIndex - 1)
+        ).forEach { neighbor ->
+            val url = neighbor.backdropUrl?.takeIf { it.isNotEmpty() }
+                ?: neighbor.posterUrl?.takeIf { it.isNotEmpty() }
+            if (url != null) {
+                val request = ImageRequest.Builder(context)
+                    .data(url)
+                    .size(712, 400)
+                    .build()
+                context.imageLoader.enqueue(request)
+            }
+        }
+    }
+
+    // Ensure expanded metadata below the active card is brought cleanly into viewport
+    LaunchedEffect(isRowFocused) {
+        if (isRowFocused) {
+            delay(260L)
+            runCatching { rowBringIntoViewRequester.bringIntoView() }
+        }
+    }
+
+    val smoothEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+
+    val animatedActiveWidth by animateDpAsState(
+        targetValue = if (isRowFocused) expandedWidth else portraitWidth,
+        animationSpec = tween(durationMillis = 300, easing = smoothEase),
+        label = "active_slot_width"
+    )
+
+    val activeBorderColor by animateColorAsState(
+        targetValue = if (isRowFocused) Color.White else Color.Transparent,
+        animationSpec = tween(durationMillis = 200),
+        label = "active_slot_border"
+    )
+
+    val activeShadow by animateDpAsState(
+        targetValue = if (isRowFocused) 12.dp else 0.dp,
+        animationSpec = tween(durationMillis = 220),
+        label = "active_slot_shadow"
+    )
+
+    val cardShape = RoundedCornerShape(10.dp)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(rowBringIntoViewRequester)
+    ) {
+        // Horizontal Strip: [Optional Left Peek] [Fixed First Active Card] [Sliding Portrait Strip]
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(cardHeight + 12.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            // Subtle peek of the previous poster on the far left edge when scrolled past index 0
+            val peekVisibleWidth = (horizontalPadding - itemSpacing).coerceAtLeast(0.dp)
+            if (previousItem != null && peekVisibleWidth > 0.dp) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(peekVisibleWidth)
+                        .height(cardHeight)
+                        .clipToBounds()
+                ) {
+                    AnimatedContent(
+                        targetState = previousItem,
+                        transitionSpec = {
+                            fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+                        },
+                        label = "left_peek_poster"
+                    ) { prev ->
+                        val prevPosterRequest = remember(prev.posterUrl) {
+                            prev.posterUrl?.takeIf { it.isNotEmpty() }?.let { url ->
+                                ImageRequest.Builder(context)
+                                    .data(url)
+                                    .size(272, 400)
+                                    .crossfade(false)
+                                    .build()
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(portraitWidth)
+                                .height(cardHeight)
+                                .offset(x = -(portraitWidth - peekVisibleWidth))
+                                .clip(cardShape)
+                                .background(TvColors.SurfaceDark)
+                                .graphicsLayer { alpha = if (isRowFocused) 0.55f else 0.4f }
+                        ) {
+                            if (prevPosterRequest != null) {
+                                AsyncImage(
+                                    model = prevPosterRequest,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = horizontalPadding),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 1. Fixed First Position: Active Rectangular Card (the ONLY D-Pad focus target in this row)
+                Box(
+                    modifier = focusModifier
+                        .width(animatedActiveWidth)
+                        .height(cardHeight)
+                        .zIndex(2f)
+                        .shadow(
+                            elevation = activeShadow,
+                            shape = cardShape,
+                            ambientColor = Color.White,
+                            spotColor = Color.White
+                        )
+                        .clip(cardShape)
+                        .background(TvColors.SurfaceDark)
+                        .border(
+                            width = if (isRowFocused) 2.5.dp else 0.dp,
+                            color = activeBorderColor,
+                            shape = cardShape
+                        )
+                        .focusRequester(slotFocusRequester)
+                        .onFocusChanged { focusState ->
+                            val nowFocused = focusState.isFocused
+                            if (isRowFocused != nowFocused) {
+                                isRowFocused = nowFocused
+                                onRowFocusChanged?.invoke(nowFocused)
+                            }
+                            if (nowFocused) {
+                                focusRegistry?.lastFocusedRequester = slotFocusRequester
+                                onFocused(activeItem)
+                            }
+                        }
+                        .onPreviewKeyEvent { event ->
+                            if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                                when (event.nativeKeyEvent.keyCode) {
+                                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                        if (safeIndex < items.lastIndex) {
+                                            scrollDirection = 1
+                                            onSelectedIndexChange(safeIndex + 1)
+                                        }
+                                        true
+                                    }
+                                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                        if (safeIndex > 0) {
+                                            scrollDirection = -1
+                                            onSelectedIndexChange(safeIndex - 1)
+                                        }
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            onClick = { onClick(activeItem) }
+                        )
+                ) {
+                    AnimatedContent(
+                        targetState = activeItem,
+                        transitionSpec = {
+                            val dir = scrollDirection
+                            (slideInHorizontally(
+                                animationSpec = tween(durationMillis = 260, easing = smoothEase),
+                                initialOffsetX = { fullWidth -> dir * (fullWidth / 5) }
+                            ) + fadeIn(animationSpec = tween(durationMillis = 240))) togetherWith
+                                (slideOutHorizontally(
+                                    animationSpec = tween(durationMillis = 220, easing = smoothEase),
+                                    targetOffsetX = { fullWidth -> -dir * (fullWidth / 5) }
+                                ) + fadeOut(animationSpec = tween(durationMillis = 180)))
+                        },
+                        label = "active_card_content"
+                    ) { currentItem ->
+                        FixedActiveSlotArtwork(
+                            item = currentItem,
+                            availability = availabilityMap[currentItem.id],
+                            isExpanded = isRowFocused
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(itemSpacing))
+
+                // 2. Sliding Strip of Portrait Posters (slides left/right while active card stays put)
+                LazyRow(
+                    state = stripListState,
+                    userScrollEnabled = false,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(cardHeight)
+                        .clipToBounds(),
+                    contentPadding = PaddingValues(end = 600.dp),
+                    horizontalArrangement = Arrangement.spacedBy(itemSpacing)
+                ) {
+                    itemsIndexed(
+                        items = trailingItems,
+                        key = { _, it -> it.id }
+                    ) { stripIdx, posterItem ->
+                        val actualIndex = stripIdx + 1
+                        StripPortraitPosterCard(
+                            item = posterItem,
+                            availability = availabilityMap[posterItem.id],
+                            width = portraitWidth,
+                            height = cardHeight,
+                            onClick = {
+                                scrollDirection = if (actualIndex >= safeIndex) 1 else -1
+                                onSelectedIndexChange(actualIndex)
+                                runCatching { slotFocusRequester.requestFocus() }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Netflix-style Metadata & Synopsis directly underneath the active rectangular card
+        AnimatedVisibility(
+            visible = isRowFocused,
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 240, easing = smoothEase)
+            ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
+            ) + fadeOut(animationSpec = tween(durationMillis = 150))
+        ) {
+            Crossfade(
+                targetState = activeItem,
+                animationSpec = tween(durationMillis = 200),
+                label = "active_item_metadata"
+            ) { currentItem ->
+                val availability = availabilityMap[currentItem.id]
+                val cleanOverview = currentItem.overview.takeIf {
+                    it.isNotBlank() && !it.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
+                }
+                val runtimeLabel = currentItem.runtimeMinutes?.takeIf { it > 0 }?.let { mins ->
+                    val hours = mins / 60
+                    val remMins = mins % 60
+                    when {
+                        hours > 0 && remMins > 0 -> "${hours} h ${remMins} m"
+                        hours > 0 -> "${hours} h"
+                        else -> "${remMins} m"
+                    }
+                }
+                val metaParts = buildList {
+                    add(currentItem.type.labelCz)
+                    if (currentItem.genres.isNotEmpty()) {
+                        add(currentItem.genres.take(2).joinToString(", "))
+                    }
+                    currentItem.year?.let { add(it.toString()) }
+                    runtimeLabel?.let { add(it) }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .padding(start = horizontalPadding, end = horizontalPadding, top = 8.dp, bottom = 4.dp)
+                        .widthIn(max = 540.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = metaParts.joinToString("  •  "),
+                            color = Color(0xFFE5E7EB),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        currentItem.displayRating?.let { rating ->
+                            Text(
+                                text = "★ $rating",
+                                color = TvColors.AccentGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                        if (availability != null && availability.heroBadges.isNotEmpty()) {
+                            Text(
+                                text = availability.heroBadges.joinToString(" · "),
+                                color = if (availability.bestQuality == VideoQuality.UHD_4K) {
+                                    TvColors.AccentGold
+                                } else {
+                                    TvColors.VipGreen
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (!cleanOverview.isNullOrBlank()) {
+                        Text(
+                            text = cleanOverview,
+                            color = Color(0xFFC8CDD6),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FixedActiveSlotArtwork(
+    item: CatalogItem,
+    availability: MediaAvailability?,
+    isExpanded: Boolean
+) {
+    val context = LocalContext.current
+    var posterFailed by remember(item.posterUrl) { mutableStateOf(false) }
+    var backdropFailed by remember(item.backdropUrl) { mutableStateOf(false) }
+
+    val posterRequest = remember(item.posterUrl) {
+        item.posterUrl?.takeIf { it.isNotEmpty() }?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(272, 400)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    val backdropRequest = remember(item.backdropUrl, item.posterUrl) {
+        val url = item.backdropUrl?.takeIf { it.isNotEmpty() }
+            ?: item.posterUrl?.takeIf { it.isNotEmpty() }
+        url?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(712, 400)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    val backdropAlpha by animateFloatAsState(
+        targetValue = if (isExpanded) 1f else 0f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "active_slot_backdrop_alpha"
+    )
+
+    // Subtle Ken Burns slow zoom + pan after dwelling on the active card
+    val kenBurnsScale = remember(item.id) { Animatable(1f) }
+    val kenBurnsOffsetX = remember(item.id) { Animatable(0f) }
+    LaunchedEffect(item.id, isExpanded) {
+        if (isExpanded) {
+            delay(900L)
+            launch {
+                kenBurnsScale.animateTo(
+                    targetValue = 1.07f,
+                    animationSpec = tween(durationMillis = 9500, easing = FastOutSlowInEasing)
+                )
+            }
+            launch {
+                kenBurnsOffsetX.animateTo(
+                    targetValue = -12f,
+                    animationSpec = tween(durationMillis = 9500, easing = FastOutSlowInEasing)
+                )
+            }
+        } else {
+            kenBurnsScale.snapTo(1f)
+            kenBurnsOffsetX.snapTo(0f)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Dark fallback canvas
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF24161A), Color(0xFF141414))
+                    )
+                )
+        )
+
+        // Base poster layer (shown when row is unfocused or as fallback)
+        if (posterRequest != null && !posterFailed) {
+            AsyncImage(
+                model = posterRequest,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                onError = { posterFailed = true },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Wide landscape backdrop layer (fades in when row is focused, with subtle Ken Burns motion)
+        if ((isExpanded || backdropAlpha > 0.01f) && backdropRequest != null && !backdropFailed) {
+            AsyncImage(
+                model = backdropRequest,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                onError = { backdropFailed = true },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        alpha = backdropAlpha
+                        scaleX = kenBurnsScale.value
+                        scaleY = kenBurnsScale.value
+                        translationX = kenBurnsOffsetX.value
+                    }
+            )
+        }
+
+        // Minimal series badge (shown only on the active expanded card so unfocused rows stay clean)
+        if (backdropAlpha > 0.05f && item.type == MediaType.SERIES) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .graphicsLayer { alpha = backdropAlpha }
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xCC0A0A0A))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "SERIÁL",
+                    color = Color(0xFFE5E5E5),
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Compact Webshare quality/language badge (shown only on the active expanded card)
+        val badgeText = availability?.shortBadge
+        if (backdropAlpha > 0.05f && !badgeText.isNullOrEmpty()) {
+            val badgeTextColor = when {
+                availability.bestQuality == VideoQuality.UHD_4K -> TvColors.AccentGold
+                availability.hasCzDub -> TvColors.VipGreen
+                else -> Color(0xFFE5E5E5)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .graphicsLayer { alpha = backdropAlpha }
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xD90A0A0A))
+                    .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = badgeText,
+                    color = badgeTextColor,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.3.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
+        // Clean title scrim at bottom of the active wide card (or when poster is missing)
+        if (backdropAlpha > 0.01f || posterRequest == null || posterFailed) {
+            val scrimAlpha = if (posterRequest == null || posterFailed) 1f else backdropAlpha
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .graphicsLayer { alpha = scrimAlpha }
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color(0xA60A0A0A),
+                                Color(0xEB0A0A0A)
+                            )
+                        )
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = item.title,
+                    color = Color.White,
+                    fontSize = if (isExpanded) 18.sp else 11.sp,
+                    lineHeight = if (isExpanded) 21.sp else 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StripPortraitPosterCard(
+    item: CatalogItem,
+    availability: MediaAvailability?,
+    width: Dp,
+    height: Dp,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    var imageFailed by remember(item.posterUrl) { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+
+    val imageRequest = remember(item.posterUrl) {
+        item.posterUrl?.takeIf { it.isNotEmpty() }?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(272, 400)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    val cardShape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(height)
+            .clip(cardShape)
+            .background(TvColors.SurfaceDark)
+            .focusProperties { canFocus = false }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF24161A), Color(0xFF141414))
+                    )
+                )
+        )
+
+        if (imageRequest != null && !imageFailed) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                onError = { imageFailed = true },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0xE60A0A0A))
+                        )
+                    )
+                    .padding(horizontal = 8.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = item.title,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 

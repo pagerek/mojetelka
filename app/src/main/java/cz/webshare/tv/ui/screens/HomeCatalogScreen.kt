@@ -47,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -87,6 +88,7 @@ import cz.webshare.tv.ui.components.TechBadgePill
 import cz.webshare.tv.ui.components.TvButton
 import cz.webshare.tv.ui.components.TvColors
 import cz.webshare.tv.ui.components.TvContinueWatchingCard
+import cz.webshare.tv.ui.components.TvFixedActiveCarouselRow
 import cz.webshare.tv.ui.components.TvNavTabItem
 import cz.webshare.tv.ui.components.tvBringIntoViewContainer
 import cz.webshare.tv.ui.components.tvBringIntoViewPadding
@@ -311,11 +313,19 @@ fun HomeCatalogScreen(
 
     val historyFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val firstSectionItemFocusRequester = remember { FocusRequester() }
+    val sectionSelectedIndices = remember { mutableStateMapOf<String, Int>() }
     var isHistoryRowFocused by remember { mutableStateOf(false) }
     var focusedRowId by remember { mutableStateOf<String?>(null) }
+    var focusedLazyRowIndex by remember { mutableStateOf<Int?>(null) }
     var pendingHistoryFocusKey by remember { mutableStateOf<String?>(null) }
     var pendingHistoryFallback by remember { mutableStateOf(false) }
     var pendingFocusNonce by remember { mutableIntStateOf(0) }
+
+    // Pin the currently focused row to the top vertical position right under the top nav bar
+    LaunchedEffect(focusedLazyRowIndex) {
+        val targetIdx = focusedLazyRowIndex ?: return@LaunchedEffect
+        listState.animateScrollToItem(index = targetIdx, scrollOffset = 0)
+    }
 
     LaunchedEffect(pendingFocusNonce) {
         if (pendingFocusNonce == 0) return@LaunchedEffect
@@ -345,20 +355,23 @@ fun HomeCatalogScreen(
         if (isLoading && filteredSections.isEmpty()) {
             HomeCatalogSkeleton()
         } else {
+            val hasTiles = showCategoryTiles && filteredSections.isNotEmpty()
+            val relevantHistory = if (filterType == null) {
+                watchHistory
+            } else {
+                watchHistory.filter { it.mediaType == filterType }
+            }
+            val hasHistory = relevantHistory.isNotEmpty()
+            val tilesRowIndex = if (hasHistory) 1 else 0
+            val sectionsStartIndex = (if (hasHistory) 1 else 0) + (if (hasTiles) 1 else 0)
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 42.dp)
+                contentPadding = PaddingValues(top = 8.dp, bottom = 260.dp)
             ) {
-                    val hasTiles = showCategoryTiles && filteredSections.isNotEmpty()
-                    val relevantHistory = if (filterType == null) {
-                        watchHistory
-                    } else {
-                        watchHistory.filter { it.mediaType == filterType }
-                    }
-
                     // 1. Continue Watching ("Pokračovat ve sledování")
-                    if (relevantHistory.isNotEmpty()) {
+                    if (hasHistory) {
                         item(key = "continue_watching") {
                             val isRowActive = focusedRowId == null || focusedRowId == "continue_watching"
                             val rowAlpha by animateFloatAsState(
@@ -400,7 +413,10 @@ fun HomeCatalogScreen(
                                     modifier = Modifier
                                         .onFocusChanged {
                                             isHistoryRowFocused = it.hasFocus
-                                            if (it.hasFocus) focusedRowId = "continue_watching"
+                                            if (it.hasFocus) {
+                                                focusedRowId = "continue_watching"
+                                                focusedLazyRowIndex = 0
+                                            }
                                         },
                                     contentPadding = PaddingValues(horizontal = 32.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -473,7 +489,12 @@ fun HomeCatalogScreen(
                             Box(
                                 modifier = Modifier
                                     .graphicsLayer { alpha = rowAlpha }
-                                    .onFocusChanged { if (it.hasFocus) focusedRowId = "category_tiles_row" }
+                                    .onFocusChanged {
+                                        if (it.hasFocus) {
+                                            focusedRowId = "category_tiles_row"
+                                            focusedLazyRowIndex = tilesRowIndex
+                                        }
+                                    }
                             ) {
                                 CategoryTilesRow(
                                     sections = filteredSections,
@@ -497,10 +518,20 @@ fun HomeCatalogScreen(
                             animationSpec = tween(200),
                             label = "sec_header_color_${section.id}"
                         )
+                        val isRankedChart = section.id == "trending_movies" ||
+                            section.id == "top_movies" ||
+                            section.id == "trending_series" ||
+                            section.id == "top_series"
+                        val rowLazyIndex = sectionsStartIndex + secIdx
                         Column(
                             modifier = Modifier
                                 .graphicsLayer { alpha = rowAlpha }
-                                .onFocusChanged { if (it.hasFocus) focusedRowId = section.id }
+                                .onFocusChanged {
+                                    if (it.hasFocus) {
+                                        focusedRowId = section.id
+                                        focusedLazyRowIndex = rowLazyIndex
+                                    }
+                                }
                                 .tvBringIntoViewContainer(topPadding = 12.dp, bottomPadding = 24.dp)
                                 .padding(top = 6.dp, bottom = 4.dp)
                         ) {
@@ -511,36 +542,59 @@ fun HomeCatalogScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 32.dp, vertical = 4.dp)
                             )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 32.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                val isRankedChart = section.id == "trending_movies" ||
-                                    section.id == "top_movies" ||
-                                    section.id == "trending_series" ||
-                                    section.id == "top_series"
-                                itemsIndexed(section.items, key = { _, item -> item.id }) { itemIdx, item ->
-                                    val topRank = if (isRankedChart && itemIdx < 10) itemIdx + 1 else null
-                                    var cardMod: Modifier = Modifier.tvTrapHorizontalEdge(
-                                        isFirst = itemIdx == 0,
-                                        isLast = itemIdx == section.items.lastIndex
-                                    )
-                                    if (secIdx == 0 && itemIdx == 0) {
-                                        cardMod = cardMod.focusRequester(firstSectionItemFocusRequester)
-                                        if (!hasTiles && relevantHistory.isEmpty() && contentFocusRequester != null) {
-                                            cardMod = cardMod.focusRequester(contentFocusRequester)
+                            if (isRankedChart) {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 32.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    itemsIndexed(section.items, key = { _, item -> item.id }) { itemIdx, item ->
+                                        val topRank = if (itemIdx < 10) itemIdx + 1 else null
+                                        var cardMod: Modifier = Modifier.tvTrapHorizontalEdge(
+                                            isFirst = itemIdx == 0,
+                                            isLast = itemIdx == section.items.lastIndex
+                                        )
+                                        if (secIdx == 0 && itemIdx == 0) {
+                                            cardMod = cardMod.focusRequester(firstSectionItemFocusRequester)
+                                            if (!hasTiles && relevantHistory.isEmpty() && contentFocusRequester != null) {
+                                                cardMod = cardMod.focusRequester(contentFocusRequester)
+                                            }
+                                        }
+                                        TvPosterCard(
+                                            item = item,
+                                            availability = availabilityMap[item.id],
+                                            modifier = cardMod,
+                                            rankNumber = topRank,
+                                            enableExpandedPreview = false,
+                                            onFocused = onFocusItem,
+                                            onClick = onOpenDetail
+                                        )
+                                    }
+                                }
+                            } else {
+                                var firstSlotFocusMod: Modifier = Modifier
+                                if (secIdx == 0) {
+                                    firstSlotFocusMod = firstSlotFocusMod.focusRequester(firstSectionItemFocusRequester)
+                                    if (!hasTiles && relevantHistory.isEmpty() && contentFocusRequester != null) {
+                                        firstSlotFocusMod = firstSlotFocusMod.focusRequester(contentFocusRequester)
+                                    }
+                                }
+                                TvFixedActiveCarouselRow(
+                                    items = section.items,
+                                    availabilityMap = availabilityMap,
+                                    selectedIndex = sectionSelectedIndices[section.id] ?: 0,
+                                    onSelectedIndexChange = { newIdx ->
+                                        sectionSelectedIndices[section.id] = newIdx
+                                    },
+                                    onFocused = onFocusItem,
+                                    onClick = onOpenDetail,
+                                    focusModifier = firstSlotFocusMod,
+                                    onRowFocusChanged = { focused ->
+                                        if (focused) {
+                                            focusedRowId = section.id
+                                            focusedLazyRowIndex = rowLazyIndex
                                         }
                                     }
-                                    TvPosterCard(
-                                        item = item,
-                                        availability = availabilityMap[item.id],
-                                        modifier = cardMod,
-                                        rankNumber = topRank,
-                                        enableExpandedPreview = (topRank == null),
-                                        onFocused = onFocusItem,
-                                        onClick = onOpenDetail
-                                    )
-                                }
+                                )
                             }
                         }
                     }
@@ -717,31 +771,20 @@ fun MyListScreen(
                             )
                         }
                     } else {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 6.dp)
-                        ) {
-                            itemsIndexed(myList, key = { _, it -> it.id }) { idx, item ->
-                                var cardMod: Modifier = Modifier.tvTrapHorizontalEdge(
-                                    isFirst = idx == 0,
-                                    isLast = idx == myList.lastIndex
-                                )
-                                if (idx == 0) {
-                                    cardMod = cardMod.focusRequester(firstMyListFocusRequester)
-                                    if (watchHistory.isEmpty() && contentFocusRequester != null) {
-                                        cardMod = cardMod.focusRequester(contentFocusRequester)
-                                    }
-                                }
-                                TvPosterCard(
-                                    item = item,
-                                    availability = availabilityMap[item.id],
-                                    modifier = cardMod,
-                                    enableExpandedPreview = true,
-                                    onFocused = onFocusItem,
-                                    onClick = onOpenDetail
-                                )
-                            }
+                        var myListSelectedIdx by remember { mutableIntStateOf(0) }
+                        var myListFocusMod: Modifier = Modifier.focusRequester(firstMyListFocusRequester)
+                        if (watchHistory.isEmpty() && contentFocusRequester != null) {
+                            myListFocusMod = myListFocusMod.focusRequester(contentFocusRequester)
                         }
+                        TvFixedActiveCarouselRow(
+                            items = myList,
+                            availabilityMap = availabilityMap,
+                            selectedIndex = myListSelectedIdx,
+                            onSelectedIndexChange = { myListSelectedIdx = it },
+                            onFocused = onFocusItem,
+                            onClick = onOpenDetail,
+                            focusModifier = myListFocusMod
+                        )
                     }
                 }
             }

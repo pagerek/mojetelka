@@ -30,10 +30,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -70,12 +72,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -799,7 +804,31 @@ fun VideoPlayerScreen(
                             borderlessInactive = true,
                             onClick = onBack
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            var logoFailed by remember(session.logoUrl) { mutableStateOf(false) }
+                            val showLogo = !session.logoUrl.isNullOrBlank() && !logoFailed
+                            if (showLogo) {
+                                val logoRequest = remember(session.logoUrl) {
+                                    ImageRequest.Builder(context)
+                                        .data(session.logoUrl)
+                                        .crossfade(true)
+                                        .build()
+                                }
+                                AsyncImage(
+                                    model = logoRequest,
+                                    contentDescription = session.item.title,
+                                    contentScale = ContentScale.Fit,
+                                    alignment = Alignment.CenterStart,
+                                    onError = { logoFailed = true },
+                                    modifier = Modifier
+                                        .heightIn(max = 42.dp)
+                                        .widthIn(max = 210.dp)
+                                        .padding(bottom = 2.dp)
+                                )
+                            }
                             Text(
                                 text = buildString {
                                     append(session.item.title)
@@ -808,8 +837,8 @@ fun VideoPlayerScreen(
                                     }
                                 },
                                 color = Color.White,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = if (showLogo) 14.sp else 20.sp,
+                                fontWeight = if (showLogo) FontWeight.Bold else FontWeight.ExtraBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )

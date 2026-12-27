@@ -60,7 +60,8 @@ data class ActivePlaybackSession(
     val startPositionMs: Long = 0L,
     val bannerMessage: String? = null,
     val playbackError: String? = null,
-    val isKids: Boolean = false
+    val isKids: Boolean = false,
+    val logoUrl: String? = null
 )
 
 data class UiState(
@@ -1346,6 +1347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+                fetchLogoForActivePlayback(item)
             }.onFailure { err ->
                 // Automatic stream link fallback if another stream exists
                 val alternatives = resolution?.allStreams?.filter { it.file.ident != stream.file.ident }.orEmpty()
@@ -1369,6 +1371,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             )
                         }
+                        fetchLogoForActivePlayback(item)
                         return@launch
                     }
                 }
@@ -1521,10 +1524,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+                fetchLogoForActivePlayback(catalogItem)
             }.onFailure {
                 // If old file ident was deleted on Webshare, open detail and resolve fresh streams
                 _uiState.update { it.copy(isResolvingStreams = false) }
                 openMediaDetail(catalogItem)
+            }
+        }
+    }
+
+    private fun fetchLogoForActivePlayback(item: CatalogItem) {
+        val tmdbKey = _uiState.value.preferences.tmdbApiKey
+        if (tmdbKey.trim().isEmpty()) return
+        viewModelScope.launch {
+            val logoUrl = runCatching { catalogApi.getTitleLogoUrl(item, tmdbKey) }.getOrNull()
+            if (!logoUrl.isNullOrBlank()) {
+                _uiState.update { current ->
+                    val active = current.activePlayback
+                    if (active != null && active.item.id == item.id && active.logoUrl != logoUrl) {
+                        current.copy(activePlayback = active.copy(logoUrl = logoUrl))
+                    } else {
+                        current
+                    }
+                }
             }
         }
     }

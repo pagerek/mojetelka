@@ -41,6 +41,7 @@ class CatalogApi(
         private const val TMDB_BASE = "https://api.themoviedb.org/3"
         private const val TMDB_IMG_POSTER = "https://image.tmdb.org/t/p/w500"
         private const val TMDB_IMG_BACKDROP = "https://image.tmdb.org/t/p/w1280"
+        private const val TMDB_IMG_LOGO = "https://image.tmdb.org/t/p/w500"
         private const val CINEMETA_BASE = "https://v3-cinemeta.strem.io"
 
         private val DIACRITICS_MAP = mapOf(
@@ -669,6 +670,65 @@ class CatalogApi(
             }
         }
     }
+
+    private val logoUrlCache = ConcurrentHashMap<String, String>()
+
+    /**
+     * Fetches a transparent PNG title logo from TMDB (/images) with Czech -> Slovak -> English
+     * preference. Results (including misses) are cached in memory for instant reuse.
+     */
+    suspend fun getTitleLogoUrl(item: CatalogItem, tmdbApiKey: String): String? =
+        withContext(Dispatchers.IO) {
+            val cleanKey = tmdbApiKey.trim()
+            if (cleanKey.isEmpty()) return@withContext null
+
+            val cacheKey = "${item.type.name}_${item.tmdbId ?: item.id}"
+            logoUrlCache[cacheKey]?.let { cached ->
+                return@withContext cached.ifEmpty { null }
+            }
+
+            val resolvedTmdbId = item.tmdbId
+                ?: runCatching { findOrSearchTmdbForItem(item, cleanKey)?.tmdbId }.getOrNull()
+                ?: run {
+                    logoUrlCache[cacheKey] = ""
+                    return@withContext null
+                }
+
+            val mediaPath = if (item.type == MediaType.SERIES) "tv" else "movie"
+            val url = "$TMDB_BASE/$mediaPath/$resolvedTmdbId/images?include_image_language=cs,sk,en,null&api_key=$cleanKey"
+            val logoUrl = runCatching {
+                val json = getJson(url) ?: return@runCatching null
+                val logos = json.optJSONArray("logos") ?: return@runCatching null
+                var bestPath: String? = null
+                var bestScore = Int.MIN_VALUE
+                for (i in 0 until logos.length()) {
+                    val obj = logos.optJSONObject(i) ?: continue
+                    val filePath = obj.optString("file_path", "").trim()
+                    if (filePath.isEmpty() || filePath.endsWith(".svg", ignoreCase = true)) continue
+                    val lang = if (obj.isNull("iso_639_1")) "" else obj.optString("iso_639_1", "")
+                    val langWeight = when (lang.lowercase()) {
+                        "cs" -> 4000
+                        "sk" -> 3000
+                        "en" -> 2000
+                        "" -> 1000
+                        else -> 0
+                    }
+                    val width = obj.optInt("width", 0)
+                    val height = obj.optInt("height", 1).coerceAtLeast(1)
+                    val isLandscape = if (width >= height) 300 else 0
+                    val votes = (obj.optDouble("vote_average", 0.0) * 10.0).toInt()
+                    val score = langWeight + isLandscape + votes
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestPath = filePath
+                    }
+                }
+                bestPath?.let { "$TMDB_IMG_LOGO$it" }
+            }.getOrNull()
+
+            logoUrlCache[cacheKey] = logoUrl.orEmpty()
+            logoUrl
+        }
 
     /**
      * Fetches full details (including seasons and episodes for SERIES).
