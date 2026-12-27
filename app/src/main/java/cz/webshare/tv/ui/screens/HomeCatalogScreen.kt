@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -316,16 +317,10 @@ fun HomeCatalogScreen(
     val sectionSelectedIndices = remember { mutableStateMapOf<String, Int>() }
     var isHistoryRowFocused by remember { mutableStateOf(false) }
     var focusedRowId by remember { mutableStateOf<String?>(null) }
-    var focusedLazyRowIndex by remember { mutableStateOf<Int?>(null) }
+    var listViewportHeightPx by remember { mutableIntStateOf(0) }
     var pendingHistoryFocusKey by remember { mutableStateOf<String?>(null) }
     var pendingHistoryFallback by remember { mutableStateOf(false) }
     var pendingFocusNonce by remember { mutableIntStateOf(0) }
-
-    // Pin the currently focused row to the top vertical position right under the top nav bar
-    LaunchedEffect(focusedLazyRowIndex) {
-        val targetIdx = focusedLazyRowIndex ?: return@LaunchedEffect
-        listState.animateScrollToItem(index = targetIdx, scrollOffset = 0)
-    }
 
     LaunchedEffect(pendingFocusNonce) {
         if (pendingFocusNonce == 0) return@LaunchedEffect
@@ -362,12 +357,12 @@ fun HomeCatalogScreen(
                 watchHistory.filter { it.mediaType == filterType }
             }
             val hasHistory = relevantHistory.isNotEmpty()
-            val tilesRowIndex = if (hasHistory) 1 else 0
-            val sectionsStartIndex = (if (hasHistory) 1 else 0) + (if (hasTiles) 1 else 0)
 
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { listViewportHeightPx = it.height },
                 contentPadding = PaddingValues(top = 8.dp, bottom = 260.dp)
             ) {
                     // 1. Continue Watching ("Pokračovat ve sledování")
@@ -387,7 +382,11 @@ fun HomeCatalogScreen(
                             Column(
                                 modifier = Modifier
                                     .graphicsLayer { alpha = rowAlpha }
-                                    .tvBringIntoViewContainer(topPadding = 12.dp, bottomPadding = 24.dp)
+                                    .tvBringIntoViewContainer(
+                                        topPadding = 8.dp,
+                                        bottomPadding = 0.dp,
+                                        pinToTopViewportHeightPx = listViewportHeightPx
+                                    )
                                     .padding(top = 2.dp, bottom = 6.dp)
                             ) {
                                 Row(
@@ -415,7 +414,6 @@ fun HomeCatalogScreen(
                                             isHistoryRowFocused = it.hasFocus
                                             if (it.hasFocus) {
                                                 focusedRowId = "continue_watching"
-                                                focusedLazyRowIndex = 0
                                             }
                                         },
                                     contentPadding = PaddingValues(horizontal = 32.dp, vertical = 4.dp),
@@ -489,10 +487,14 @@ fun HomeCatalogScreen(
                             Box(
                                 modifier = Modifier
                                     .graphicsLayer { alpha = rowAlpha }
+                                    .tvBringIntoViewContainer(
+                                        topPadding = 8.dp,
+                                        bottomPadding = 0.dp,
+                                        pinToTopViewportHeightPx = listViewportHeightPx
+                                    )
                                     .onFocusChanged {
                                         if (it.hasFocus) {
                                             focusedRowId = "category_tiles_row"
-                                            focusedLazyRowIndex = tilesRowIndex
                                         }
                                     }
                             ) {
@@ -522,17 +524,19 @@ fun HomeCatalogScreen(
                             section.id == "top_movies" ||
                             section.id == "trending_series" ||
                             section.id == "top_series"
-                        val rowLazyIndex = sectionsStartIndex + secIdx
                         Column(
                             modifier = Modifier
                                 .graphicsLayer { alpha = rowAlpha }
                                 .onFocusChanged {
                                     if (it.hasFocus) {
                                         focusedRowId = section.id
-                                        focusedLazyRowIndex = rowLazyIndex
                                     }
                                 }
-                                .tvBringIntoViewContainer(topPadding = 12.dp, bottomPadding = 24.dp)
+                                .tvBringIntoViewContainer(
+                                    topPadding = 8.dp,
+                                    bottomPadding = 0.dp,
+                                    pinToTopViewportHeightPx = listViewportHeightPx
+                                )
                                 .padding(top = 6.dp, bottom = 4.dp)
                         ) {
                             Text(
@@ -591,7 +595,6 @@ fun HomeCatalogScreen(
                                     onRowFocusChanged = { focused ->
                                         if (focused) {
                                             focusedRowId = section.id
-                                            focusedLazyRowIndex = rowLazyIndex
                                         }
                                     }
                                 )

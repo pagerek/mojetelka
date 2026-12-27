@@ -752,7 +752,6 @@ fun TvFixedActiveCarouselRow(
     val context = LocalContext.current
     val focusRegistry = LocalFocusRestoreRegistry.current
     val slotFocusRequester = remember { FocusRequester() }
-    val rowBringIntoViewRequester = remember { BringIntoViewRequester() }
     val interactionSource = remember { MutableInteractionSource() }
 
     val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
@@ -776,16 +775,11 @@ fun TvFixedActiveCarouselRow(
         }
     }
 
-    // Notify parent of focused item for ambient lighting / hero state
-    LaunchedEffect(isRowFocused, activeItem.id) {
-        if (isRowFocused) {
-            onFocused(activeItem)
-        }
-    }
-
-    // Prefetch adjacent backdrops so Left/Right transitions have zero loading flash
-    LaunchedEffect(isRowFocused, safeIndex, items) {
+    // Debounced focus notification & neighbor prefetch so rapid UP/DOWN/LEFT/RIGHT scrolling stays 60 FPS
+    LaunchedEffect(isRowFocused, safeIndex, activeItem.id) {
         if (!isRowFocused) return@LaunchedEffect
+        delay(140L)
+        onFocused(activeItem)
         listOfNotNull(
             items.getOrNull(safeIndex + 1),
             items.getOrNull(safeIndex + 2),
@@ -803,40 +797,30 @@ fun TvFixedActiveCarouselRow(
         }
     }
 
-    // Ensure expanded metadata below the active card is brought cleanly into viewport
-    LaunchedEffect(isRowFocused) {
-        if (isRowFocused) {
-            delay(260L)
-            runCatching { rowBringIntoViewRequester.bringIntoView() }
-        }
-    }
-
     val smoothEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
 
     val animatedActiveWidth by animateDpAsState(
         targetValue = if (isRowFocused) expandedWidth else portraitWidth,
-        animationSpec = tween(durationMillis = 300, easing = smoothEase),
+        animationSpec = tween(durationMillis = 220, easing = smoothEase),
         label = "active_slot_width"
     )
 
     val activeBorderColor by animateColorAsState(
         targetValue = if (isRowFocused) Color.White else Color.Transparent,
-        animationSpec = tween(durationMillis = 200),
+        animationSpec = tween(durationMillis = 160),
         label = "active_slot_border"
     )
 
-    val activeShadow by animateDpAsState(
-        targetValue = if (isRowFocused) 12.dp else 0.dp,
-        animationSpec = tween(durationMillis = 220),
-        label = "active_slot_shadow"
+    val metadataAlpha by animateFloatAsState(
+        targetValue = if (isRowFocused) 1f else 0f,
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "active_metadata_alpha"
     )
 
     val cardShape = RoundedCornerShape(10.dp)
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .bringIntoViewRequester(rowBringIntoViewRequester)
+        modifier = modifier.fillMaxWidth()
     ) {
         // Horizontal Strip: [Optional Left Peek] [Fixed First Active Card] [Sliding Portrait Strip]
         Box(
@@ -905,12 +889,6 @@ fun TvFixedActiveCarouselRow(
                         .width(animatedActiveWidth)
                         .height(cardHeight)
                         .zIndex(2f)
-                        .shadow(
-                            elevation = activeShadow,
-                            shape = cardShape,
-                            ambientColor = Color.White,
-                            spotColor = Color.White
-                        )
                         .clip(cardShape)
                         .background(TvColors.SurfaceDark)
                         .border(
@@ -927,7 +905,6 @@ fun TvFixedActiveCarouselRow(
                             }
                             if (nowFocused) {
                                 focusRegistry?.lastFocusedRequester = slotFocusRequester
-                                onFocused(activeItem)
                             }
                         }
                         .onPreviewKeyEvent { event ->
@@ -1016,95 +993,94 @@ fun TvFixedActiveCarouselRow(
             }
         }
 
-        // 3. Netflix-style Metadata & Synopsis directly underneath the active rectangular card
-        AnimatedVisibility(
-            visible = isRowFocused,
-            enter = expandVertically(
-                animationSpec = tween(durationMillis = 240, easing = smoothEase)
-            ) + fadeIn(animationSpec = tween(durationMillis = 220)),
-            exit = shrinkVertically(
-                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
-            ) + fadeOut(animationSpec = tween(durationMillis = 150))
+        // 3. Netflix-style Metadata & Synopsis in a fixed-height container (zero vertical re-layout during scroll!)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .graphicsLayer { alpha = metadataAlpha }
         ) {
-            Crossfade(
-                targetState = activeItem,
-                animationSpec = tween(durationMillis = 200),
-                label = "active_item_metadata"
-            ) { currentItem ->
-                val availability = availabilityMap[currentItem.id]
-                val cleanOverview = currentItem.overview.takeIf {
-                    it.isNotBlank() && !it.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
-                }
-                val runtimeLabel = currentItem.runtimeMinutes?.takeIf { it > 0 }?.let { mins ->
-                    val hours = mins / 60
-                    val remMins = mins % 60
-                    when {
-                        hours > 0 && remMins > 0 -> "${hours} h ${remMins} m"
-                        hours > 0 -> "${hours} h"
-                        else -> "${remMins} m"
+            if (isRowFocused || metadataAlpha > 0.01f) {
+                Crossfade(
+                    targetState = activeItem,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "active_item_metadata"
+                ) { currentItem ->
+                    val availability = availabilityMap[currentItem.id]
+                    val cleanOverview = currentItem.overview.takeIf {
+                        it.isNotBlank() && !it.contains("dostupné ke streamování přes Webshare", ignoreCase = true)
                     }
-                }
-                val metaParts = buildList {
-                    add(currentItem.type.labelCz)
-                    if (currentItem.genres.isNotEmpty()) {
-                        add(currentItem.genres.take(2).joinToString(", "))
-                    }
-                    currentItem.year?.let { add(it.toString()) }
-                    runtimeLabel?.let { add(it) }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .padding(start = horizontalPadding, end = horizontalPadding, top = 8.dp, bottom = 4.dp)
-                        .widthIn(max = 540.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = metaParts.joinToString("  •  "),
-                            color = Color(0xFFE5E7EB),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        currentItem.displayRating?.let { rating ->
-                            Text(
-                                text = "★ $rating",
-                                color = TvColors.AccentGold,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
-                            )
+                    val runtimeLabel = currentItem.runtimeMinutes?.takeIf { it > 0 }?.let { mins ->
+                        val hours = mins / 60
+                        val remMins = mins % 60
+                        when {
+                            hours > 0 && remMins > 0 -> "${hours} h ${remMins} m"
+                            hours > 0 -> "${hours} h"
+                            else -> "${remMins} m"
                         }
-                        if (availability != null && availability.heroBadges.isNotEmpty()) {
+                    }
+                    val metaParts = buildList {
+                        add(currentItem.type.labelCz)
+                        if (currentItem.genres.isNotEmpty()) {
+                            add(currentItem.genres.take(2).joinToString(", "))
+                        }
+                        currentItem.year?.let { add(it.toString()) }
+                        runtimeLabel?.let { add(it) }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .padding(start = horizontalPadding, end = horizontalPadding, top = 6.dp)
+                            .widthIn(max = 540.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Text(
-                                text = availability.heroBadges.joinToString(" · "),
-                                color = if (availability.bestQuality == VideoQuality.UHD_4K) {
-                                    TvColors.AccentGold
-                                } else {
-                                    TvColors.VipGreen
-                                },
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
+                                text = metaParts.joinToString("  •  "),
+                                color = Color(0xFFE5E7EB),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            currentItem.displayRating?.let { rating ->
+                                Text(
+                                    text = "★ $rating",
+                                    color = TvColors.AccentGold,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            if (availability != null && availability.heroBadges.isNotEmpty()) {
+                                Text(
+                                    text = availability.heroBadges.joinToString(" · "),
+                                    color = if (availability.bestQuality == VideoQuality.UHD_4K) {
+                                        TvColors.AccentGold
+                                    } else {
+                                        TvColors.VipGreen
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    }
 
-                    if (!cleanOverview.isNullOrBlank()) {
-                        Text(
-                            text = cleanOverview,
-                            color = Color(0xFFC8CDD6),
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (!cleanOverview.isNullOrBlank()) {
+                            Text(
+                                text = cleanOverview,
+                                color = Color(0xFFC8CDD6),
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -1974,24 +1950,30 @@ fun TvIconButton(
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tvBringIntoViewContainer(
     topPadding: Dp = 14.dp,
-    bottomPadding: Dp = 28.dp
+    bottomPadding: Dp = 28.dp,
+    pinToTopViewportHeightPx: Int = 0
 ): Modifier = composed {
     val density = LocalDensity.current
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     val topPx = with(density) { topPadding.toPx() }
     val bottomPx = with(density) { bottomPadding.toPx() }
 
-    val responder = remember(topPx, bottomPx) {
+    val responder = remember(topPx, bottomPx, pinToTopViewportHeightPx) {
         object : BringIntoViewResponder {
             override fun calculateRectForParent(localRect: Rect): Rect {
                 if (containerSize.height <= 0 || containerSize.width <= 0) {
                     return localRect
                 }
+                val bottom = if (pinToTopViewportHeightPx > 0) {
+                    (pinToTopViewportHeightPx.toFloat() - topPx).coerceAtLeast(containerSize.height.toFloat())
+                } else {
+                    containerSize.height.toFloat() + bottomPx
+                }
                 return Rect(
                     left = localRect.left,
                     top = -topPx,
                     right = localRect.right,
-                    bottom = containerSize.height.toFloat() + bottomPx
+                    bottom = bottom
                 )
             }
 

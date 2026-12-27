@@ -1,6 +1,6 @@
 {
-  "versionCode": 22,
-  "versionName": "1.4.2",
+  "versionCode": 23,
+  "versionName": "1.4.3",
   "apkUrl": "https://raw.githubusercontent.com/pagerek/mojetelka/main/WebshareTV.apk",
-  "changelog": "Fixní obdélníková aktivní karta na prvním místě s plynulým posouváním pásu plakátů, fixní svislá pozice aktivního řádku, obrysová Top 10 čísla s překryvem plakátu, čistší neaktivní plakáty, jemný Ken Burns efekt a TMDB loga v levém horním rohu přehrávače."
+  "changelog": "Výrazně plynulejší pohyb nahoru a dolů: sjednocený nativní BringIntoView scroll bez soupeřících animací, pevná výška řádků bez přeskakování metadat, odstranění náročného animovaného stínu a debouncing pro Ambilight i přednačítání obrázků."
 }
